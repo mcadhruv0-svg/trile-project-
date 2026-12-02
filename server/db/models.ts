@@ -22,6 +22,7 @@ export interface DocumentMetrics {
   embeddingCount: number;
   indexingDurationMs: number;
   totalDurationMs: number;
+  failedOcrPages?: Array<{ pageNumber: number; error: string }>;
 }
 
 export interface UserProfileRecord {
@@ -77,6 +78,8 @@ export interface ExtractedPage {
   rawText: string;
   charCount: number;
   extractionMethod: 'text' | 'ocr';
+  unreadable?: boolean;
+  ocrError?: string;
 }
 
 export interface CleanedPage {

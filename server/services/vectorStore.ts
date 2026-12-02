@@ -1,7 +1,7 @@
 import { config } from '../config';
 import { DocumentChunk, RetrievalResult } from '../db/models';
 import { db, isValidEntityId } from '../db/database';
-import { formatVectorLiteral, isLocalInMemoryMode, pgQuery } from '../db/supabaseClient';
+import { formatVectorLiteral, isLocalInMemoryMode, pgQuery, validateEmbeddingVector } from '../db/supabaseClient';
 import { inMemoryDb } from '../db/inMemoryDatabase';
 import {
   LocalSemanticEmbeddingService,
@@ -29,12 +29,17 @@ export interface RawCandidateRow {
 }
 
 function dotProduct(a: number[], b: number[]): number {
+  if (!Array.isArray(a) || !Array.isArray(b)) return 0;
   const len = Math.min(a.length, b.length);
+  if (len === 0) return 0;
   let sum = 0;
   for (let i = 0; i < len; i++) {
-    sum += a[i] * b[i];
+    const va = a[i];
+    const vb = b[i];
+    if (!Number.isFinite(va) || !Number.isFinite(vb)) continue;
+    sum += va * vb;
   }
-  return sum;
+  return Number.isFinite(sum) ? sum : 0;
 }
 
 const GENERIC_CLAUSE_WORDS = new Set([
@@ -417,8 +422,11 @@ export class VectorStore {
    */
   async upsertChunks(chunks: DocumentChunk[], vectors: number[][]): Promise<void> {
     if (chunks.length === 0) return;
+    const validatedVectors = vectors.map((vec, idx) =>
+      validateEmbeddingVector(vec, `embedding vector at index ${idx}`)
+    );
     const { documentId, userId, notebookId } = chunks[0];
-    await db.saveDocumentChunksAndVectors(documentId, userId, notebookId, chunks, vectors);
+    await db.saveDocumentChunksAndVectors(documentId, userId, notebookId, chunks, validatedVectors);
   }
 
   /**

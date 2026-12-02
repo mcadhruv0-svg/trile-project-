@@ -9,6 +9,7 @@ import { chunker } from '../services/chunker';
 import { chunkValidator } from '../services/chunkValidator';
 import { embeddingService } from '../services/embeddingService';
 import { vectorStore } from '../services/vectorStore';
+import { isQStashDispatchEnabled, jobQueueService } from './jobQueueService';
 
 export class DocumentProcessor {
   private activeDocumentIds = new Set<string>();
@@ -83,7 +84,7 @@ export class DocumentProcessor {
       let dirtyCheckpointCount = 0;
       let checkpointSaveChain: Promise<void> = Promise.resolve();
       const flushOcrCheckpoint = (force: boolean) => {
-        if (dirtyCheckpointCount === 0 || (!force && dirtyCheckpointCount < 6)) {
+        if (dirtyCheckpointCount === 0 || (!force && dirtyCheckpointCount < 1)) {
           return checkpointSaveChain;
         }
         dirtyCheckpointCount = 0;
@@ -94,9 +95,9 @@ export class DocumentProcessor {
         return checkpointSaveChain;
       };
 
-      let extractedPages;
+      let extractionResult;
       try {
-        extractedPages = await pdfExtractor.extractPagesFromBuffer(
+        extractionResult = await pdfExtractor.extractPagesResumable(
           fileBuffer,
           doc.originalFileName,
           async ({ processedPages, totalPages: reportedTotal, message, status, currentStage }) => {
@@ -122,6 +123,7 @@ export class DocumentProcessor {
           },
           {
             initialOcrPages: cachedOcrPages,
+            maxOcrBatchesPerRun: config.IS_VERCEL ? config.VERCEL_MAX_OCR_BATCHES_PER_RUN : Infinity,
             onOcrBatchCompleted: async (batchMap) => {
               batchMap.forEach((txt, pNum) => {
                 checkpointPagesObj[String(pNum)] = txt;
@@ -136,21 +138,62 @@ export class DocumentProcessor {
         throw extractErr;
       }
 
+      if (!extractionResult.completed) {
+        await flushOcrCheckpoint(true);
+        const ratio =
+          extractionResult.totalPages > 0
+            ? Math.min(1, extractionResult.processedPages / extractionResult.totalPages)
+            : 0;
+        const progressPct = Math.min(58, Math.max(36, Math.round(36 + ratio * 22)));
+
+        await db.updateDocument(documentId, {
+          status: 'OCR',
+          currentStage: `Optical Character Recognition (${extractionResult.processedOcrPages}/${extractionResult.totalOcrPages} scanned pages)`,
+          progress: progressPct,
+          processedPages: extractionResult.processedPages,
+          totalPages: extractionResult.totalPages,
+          message: extractionResult.message,
+        });
+
+        if (!isQStashDispatchEnabled()) {
+          throw new Error(
+            'QSTASH_NOT_CONFIGURED: Multi-batch serverless OCR on Vercel requires Upstash QStash configuration (QSTASH_TOKEN, QSTASH_CURRENT_SIGNING_KEY, QSTASH_NEXT_SIGNING_KEY, and HTTPS APP_URL).'
+          );
+        }
+
+        await db.requeueContinuationJob(claimedJobId);
+        const msgId = await jobQueueService.dispatchContinuationJob(doc, claimedJobId);
+        if (msgId) {
+          await db.updateJobProviderRef(claimedJobId, 'qstash', msgId);
+        }
+        console.log(
+          `[DocumentProcessor] Paused OCR checkpoint (${extractionResult.processedOcrPages}/${extractionResult.totalOcrPages} scanned pages) and queued QStash continuation for ${documentId}.`
+        );
+        return { processed: true, status: 'OCR_CONTINUING' };
+      }
+
+      const extractedPages = extractionResult.pages;
       const extractDuration = Date.now() - extractStart;
       const totalPages = extractedPages.length || 1;
-      const ocrPages = extractedPages.filter((p) => p.extractionMethod === 'ocr');
+      const ocrPages = extractedPages.filter((p) => p.extractionMethod === 'ocr' && !p.unreadable);
+      const failedOcrPages = extractedPages
+        .filter((p) => Boolean(p.ocrError))
+        .map((p) => ({ pageNumber: p.pageNumber, error: p.ocrError! }));
 
       let totalExtractedChars = 0;
       extractedPages.forEach((p) => {
         totalExtractedChars += p.charCount;
       });
 
-      if (ocrPages.length > 0) {
+      if (ocrPages.length > 0 || failedOcrPages.length > 0) {
         await db.updateDocument(documentId, {
           status: 'OCR',
           currentStage: `Optical Character Recognition (${ocrPages.length} scanned pages)`,
           progress: 58,
-          message: `Completed OCR transcription across ${ocrPages.length} scanned or low-density pages.`,
+          message:
+            failedOcrPages.length > 0
+              ? `Completed OCR across ${ocrPages.length} page(s); ${failedOcrPages.length} page(s) recorded page-level OCR warnings.`
+              : `Completed OCR transcription across ${ocrPages.length} scanned or low-density pages.`,
           processedPages: totalPages,
           totalPages,
         });
@@ -232,13 +275,17 @@ export class DocumentProcessor {
         embeddingCount: vectors.length,
         indexingDurationMs: indexingDuration,
         totalDurationMs: totalDuration,
+        ...(failedOcrPages.length > 0 ? { failedOcrPages } : {}),
       };
 
       await db.updateDocument(documentId, {
         status: 'COMPLETED',
         currentStage: 'Document Ingestion Complete',
         progress: 100,
-        message: `Successfully indexed ${validChunks.length} chunks across ${totalPages} pages into PostgreSQL pgvector.`,
+        message:
+          failedOcrPages.length > 0
+            ? `Indexed ${validChunks.length} chunks across ${totalPages} pages (${failedOcrPages.length} page(s) unreadable via OCR: p.${failedOcrPages.map((f) => f.pageNumber).join(', ')}).`
+            : `Successfully indexed ${validChunks.length} chunks across ${totalPages} pages into PostgreSQL pgvector.`,
         processedPages: totalPages,
         totalPages,
         chunkCount: validChunks.length,
@@ -247,7 +294,9 @@ export class DocumentProcessor {
       });
 
       await db.completeProcessingJob(claimedJobId);
-      await storageService.deleteOcrCheckpoint(doc.storagePath).catch(() => {});
+      if (failedOcrPages.length === 0) {
+        await storageService.deleteOcrCheckpoint(doc.storagePath).catch(() => {});
+      }
 
       console.log(
         `[Pipeline Complete] "${doc.originalFileName}" (${documentId}): ${totalPages} pages, ${validChunks.length} chunks, ${totalDuration}ms`

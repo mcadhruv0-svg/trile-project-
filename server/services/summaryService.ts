@@ -5,9 +5,10 @@ import { pdfExtractor } from './pdfExtractor';
 import { storageService } from './storageService';
 import {
   AIServiceError,
-  GEMINI_TEXT_MODELS,
   classifyGeminiError,
   getGeminiClientOrThrow,
+  getGeminiTextModels,
+  getRetryDelayMs,
 } from './aiClient';
 
 export interface ChatMessageInput {
@@ -21,50 +22,97 @@ export class SummaryService {
   private inFlightChatSummaries: Map<string, Promise<any>> = new Map();
   private inFlightDocSummaries: Map<string, Promise<any>> = new Map();
 
+  private isPermanentGlobalError(classified: AIServiceError): boolean {
+    return (
+      classified.code === 'GEMINI_API_KEY_MISSING' ||
+      classified.code === 'GEMINI_API_KEY_INVALID' ||
+      classified.code === 'GEMINI_INVALID_REQUEST'
+    );
+  }
+
   private async callGeminiWithFallback(
     client: GoogleGenAI,
     prompt: string,
     systemInstruction: string | undefined,
     timeoutMs: number
   ): Promise<string> {
-    const now = Date.now();
+    const models = getGeminiTextModels();
+    const MAX_RETRY_PASSES = 2;
+    const TIME_BUDGET_MS = Math.max(45_000, timeoutMs + 20_000);
+    const startTime = Date.now();
+
     let lastError: AIServiceError | null = null;
+    let lastRetryAfterMs: number | undefined;
     let attempted = false;
 
-    for (const modelName of GEMINI_TEXT_MODELS) {
-      const cooldown = this.modelCooldowns.get(modelName) || 0;
-      if (now < cooldown) continue;
-      attempted = true;
+    for (let pass = 0; pass <= MAX_RETRY_PASSES; pass++) {
+      if (Date.now() - startTime >= TIME_BUDGET_MS) break;
 
-      try {
-        const config: Record<string, any> = {
-          abortSignal: AbortSignal.timeout(timeoutMs),
-        };
-        if (systemInstruction) {
-          config.systemInstruction = systemInstruction;
-        }
-        if (modelName !== 'gemini-4-hydrogen') {
-          config.temperature = 0.2;
-        }
+      if (pass > 0) {
+        const delayMs = getRetryDelayMs(pass - 1, 900, lastRetryAfterMs, 12_000);
+        if (Date.now() - startTime + delayMs > TIME_BUDGET_MS) break;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
 
-        const response: any = await client.models.generateContent({
-          model: modelName,
-          contents: [{ role: 'user', parts: [{ text: prompt }] }],
-          config,
-        });
+      const now = Date.now();
+      const readyModels = models.filter((m) => now >= (this.modelCooldowns.get(m) || 0));
+      const candidateModels = readyModels.length > 0 ? readyModels : models;
+      let sawRetryableFailure = false;
 
-        const text = response?.text?.trim();
-        if (text) {
-          return text;
+      for (const modelName of candidateModels) {
+        if (Date.now() - startTime >= TIME_BUDGET_MS) break;
+        attempted = true;
+
+        try {
+          const genConfig: Record<string, any> = {
+            abortSignal: AbortSignal.timeout(timeoutMs),
+          };
+          if (systemInstruction) {
+            genConfig.systemInstruction = systemInstruction;
+          }
+          if (!modelName.startsWith('gemini-4-')) {
+            genConfig.temperature = 0.2;
+          }
+
+          const response: any = await client.models.generateContent({
+            model: modelName,
+            contents: [{ role: 'user', parts: [{ text: prompt }] }],
+            config: genConfig,
+          });
+
+          const text = response?.text?.trim();
+          if (text) {
+            return text;
+          }
+        } catch (err: any) {
+          const classified = classifyGeminiError(err);
+          lastError = classified;
+
+          if (this.isPermanentGlobalError(classified)) {
+            throw classified;
+          }
+
+          if (classified.retryAfterMs) {
+            lastRetryAfterMs = Math.max(lastRetryAfterMs || 0, classified.retryAfterMs);
+          }
+
+          if (classified.statusCode === 404) {
+            this.modelCooldowns.set(modelName, Date.now() + 5 * 60_000);
+            continue;
+          }
+
+          if (classified.retryable) {
+            sawRetryableFailure = true;
+            const cooldownMs = classified.retryAfterMs
+              ? Math.min(20_000, Math.max(8_000, classified.retryAfterMs))
+              : 10_000;
+            this.modelCooldowns.set(modelName, Date.now() + cooldownMs);
+          }
         }
-      } catch (err: any) {
-        const classified = classifyGeminiError(err);
-        lastError = classified;
-        if (classified.code === 'GEMINI_API_KEY_INVALID') {
-          throw classified;
-        }
-        const duration = classified.code === 'GEMINI_RATE_LIMIT' ? 45000 : 15000;
-        this.modelCooldowns.set(modelName, Date.now() + duration);
+      }
+
+      if (!sawRetryableFailure) {
+        break;
       }
     }
 

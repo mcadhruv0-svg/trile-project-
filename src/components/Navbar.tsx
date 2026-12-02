@@ -10,7 +10,6 @@ import {
   ChevronDown,
   Sun,
   Moon,
-  Download,
 } from 'lucide-react';
 import { StudentProfile } from '../types';
 
@@ -123,17 +122,6 @@ export const Navbar: React.FC<NavbarProps> = ({
 
       {/* Right Side: Actions + Theme Toggle + Profile Menu */}
       <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-        {/* Project ZIP Download Button */}
-        <a
-          href="/api/download-zip"
-          download="study-ai-rag-project.zip"
-          className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold text-[#2563EB] bg-[#ECF2FF] hover:bg-[#DBEAFE] border border-[#2563EB]/20 transition-all cursor-pointer shadow-2xs"
-          title="Download complete project source code ZIP"
-        >
-          <Download className="w-3.5 h-3.5" />
-          <span>Download ZIP</span>
-        </a>
-
         {/* Theme Quick Toggle Button */}
         {onToggleTheme && (
           <button
@@ -226,15 +214,6 @@ export const Navbar: React.FC<NavbarProps> = ({
                     </button>
                   )}
 
-                  <a
-                    href="/api/download-zip"
-                    download="study-ai-rag-project.zip"
-                    onClick={() => setIsProfileOpen(false)}
-                    className="w-full flex items-center gap-2.5 px-3 py-2 text-xs font-medium text-[#2563EB] hover:bg-[#ECF2FF] rounded-lg transition-colors text-left cursor-pointer"
-                  >
-                    <Download className="w-4 h-4 text-[#2563EB]" />
-                    <span>Download Project ZIP</span>
-                  </a>
                 </div>
 
                 {onLogout && (

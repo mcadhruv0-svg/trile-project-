@@ -787,6 +787,10 @@ export default function App() {
             setAuthMode('register');
             setCurrentView('auth');
           }}
+          onViewDemo={() => {
+            setAuthMode('login');
+            setCurrentView('auth');
+          }}
           onSignIn={() => {
             setAuthMode('login');
             setCurrentView('auth');

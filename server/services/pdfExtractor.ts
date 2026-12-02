@@ -1,12 +1,13 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { createRequire } from 'module';
+import { PDFParse } from 'pdf-parse';
+import mammoth from 'mammoth';
+import WordExtractor from 'word-extractor';
+import { config } from '../config';
 import { ExtractedPage } from '../db/models';
 import { AIServiceError } from './aiClient';
 import { ocrService } from './ocrService';
-
-const appRequire = createRequire(path.resolve(process.cwd(), 'package.json'));
 
 export type ExtractionProgressCallback = (info: {
   processedPages: number;
@@ -19,37 +20,26 @@ export type ExtractionProgressCallback = (info: {
 export interface ExtractionOptions {
   initialOcrPages?: Map<number, string>;
   onOcrBatchCompleted?: (completedPages: Map<number, string>) => Promise<void> | void;
+  /**
+   * Limits how many OCR batches run in a single invocation (e.g. Vercel serverless 60s budget).
+   * Remaining scanned pages are preserved via onOcrBatchCompleted checkpoints and resumed in a continuation job.
+   */
+  maxOcrBatchesPerRun?: number;
 }
 
-const getPDFParse = (): any => {
-  try {
-    const mod = appRequire('pdf-parse');
-    return mod.PDFParse || mod.default?.PDFParse || mod;
-  } catch (err) {
-    console.warn('Failed to load pdf-parse module:', err);
-    return null;
-  }
-};
-
-const getMammoth = (): any => {
-  try {
-    const mod = appRequire('mammoth');
-    return mod.default || mod;
-  } catch (err) {
-    console.warn('Failed to load mammoth module:', err);
-    return null;
-  }
-};
-
-const getWordExtractor = (): any => {
-  try {
-    const mod = appRequire('word-extractor');
-    return mod.default || mod;
-  } catch (err) {
-    console.warn('Failed to load word-extractor module:', err);
-    return null;
-  }
-};
+export type ResumableExtractionResult =
+  | {
+      completed: true;
+      pages: ExtractedPage[];
+    }
+  | {
+      completed: false;
+      processedPages: number;
+      totalPages: number;
+      processedOcrPages: number;
+      totalOcrPages: number;
+      message: string;
+    };
 
 export class PDFExtractor {
   async extractPages(
@@ -72,25 +62,44 @@ export class PDFExtractor {
     onProgress?: ExtractionProgressCallback,
     options?: ExtractionOptions
   ): Promise<ExtractedPage[]> {
+    const result = await this.extractPagesResumable(dataBuffer, originalFileName, onProgress, {
+      ...options,
+      maxOcrBatchesPerRun: Infinity,
+    });
+    if ('pages' in result) {
+      return result.pages;
+    }
+    throw new Error(result.message || 'Document extraction did not complete.');
+  }
+
+  async extractPagesResumable(
+    dataBuffer: Buffer,
+    originalFileName: string,
+    onProgress?: ExtractionProgressCallback,
+    options?: ExtractionOptions
+  ): Promise<ResumableExtractionResult> {
     const ext = path.extname(originalFileName).toLowerCase();
 
     if (ext === '.txt' || ext === '.md') {
-      return this.extractFromTextBuffer(dataBuffer);
+      return { completed: true, pages: await this.extractFromTextBuffer(dataBuffer) };
     }
 
     if (ext === '.docx') {
-      return this.extractFromDocxBuffer(dataBuffer, originalFileName);
+      return { completed: true, pages: await this.extractFromDocxBuffer(dataBuffer, originalFileName) };
     }
 
     if (ext === '.doc') {
-      return this.extractFromDocBuffer(dataBuffer, originalFileName);
+      return { completed: true, pages: await this.extractFromDocBuffer(dataBuffer, originalFileName) };
     }
 
     if (['.png', '.jpg', '.jpeg', '.webp'].includes(ext)) {
-      return this.extractFromImageBuffer(dataBuffer, originalFileName, ext);
+      return {
+        completed: true,
+        pages: await this.extractFromImageBuffer(dataBuffer, originalFileName, ext),
+      };
     }
 
-    return this.extractFromPDFBuffer(dataBuffer, originalFileName, onProgress, options);
+    return this.extractFromPDFBufferResumable(dataBuffer, originalFileName, onProgress, options);
   }
 
   private async extractFromTextBuffer(dataBuffer: Buffer): Promise<ExtractedPage[]> {
@@ -153,21 +162,16 @@ export class PDFExtractor {
 
   private async extractFromDocxBuffer(dataBuffer: Buffer, originalFileName: string): Promise<ExtractedPage[]> {
     try {
-      const mammothMod = getMammoth();
-      if (!mammothMod) {
-        throw new Error('Mammoth module not available');
-      }
-
       let text = '';
       try {
-        const mdResult = await mammothMod.convertToMarkdown({ buffer: dataBuffer });
+        const mdResult = await mammoth.convertToMarkdown({ buffer: dataBuffer });
         text = mdResult?.value?.trim() || '';
       } catch (e) {
         console.warn('Docx markdown conversion note:', e);
       }
 
       if (!text) {
-        const rawResult = await mammothMod.extractRawText({ buffer: dataBuffer });
+        const rawResult = await mammoth.extractRawText({ buffer: dataBuffer });
         text = rawResult?.value?.trim() || '';
       }
 
@@ -186,14 +190,11 @@ export class PDFExtractor {
     let lastError: string | null = null;
     try {
       fs.writeFileSync(tmpPath, dataBuffer);
-      const WordExtractorMod = getWordExtractor();
-      if (WordExtractorMod) {
-        const extractor = new WordExtractorMod();
-        const extracted = await extractor.extract(tmpPath);
-        const body = extracted?.getBody()?.trim() || '';
-        if (body && body.length > 0) {
-          return this.paginateTextContent(body, originalFileName);
-        }
+      const extractor = new WordExtractor();
+      const extracted = await extractor.extract(tmpPath);
+      const body = extracted?.getBody()?.trim() || '';
+      if (body && body.length > 0) {
+        return this.paginateTextContent(body, originalFileName);
       }
     } catch (err: any) {
       lastError = err?.message || String(err);
@@ -205,13 +206,10 @@ export class PDFExtractor {
     }
 
     try {
-      const mammothMod = getMammoth();
-      if (mammothMod) {
-        const rawResult = await mammothMod.extractRawText({ buffer: dataBuffer });
-        const text = rawResult?.value?.trim() || '';
-        if (text && text.length > 0) {
-          return this.paginateTextContent(text, originalFileName);
-        }
+      const rawResult = await mammoth.extractRawText({ buffer: dataBuffer });
+      const text = rawResult?.value?.trim() || '';
+      if (text && text.length > 0) {
+        return this.paginateTextContent(text, originalFileName);
       }
     } catch (err: any) {
       if (!lastError) {
@@ -275,23 +273,18 @@ export class PDFExtractor {
     return 0;
   }
 
-  private async extractFromPDFBuffer(
+  private async extractFromPDFBufferResumable(
     dataBuffer: Buffer,
     originalFileName: string,
     onProgress?: ExtractionProgressCallback,
     options?: ExtractionOptions
-  ): Promise<ExtractedPage[]> {
+  ): Promise<ResumableExtractionResult> {
     const detectedTotalPages = this.detectPDFPageCount(dataBuffer);
     const pagesList: { pageNumber: number; text: string }[] = [];
     let parserTotalPages = 0;
 
     let parser: any;
     try {
-      const PDFParse = getPDFParse();
-      if (!PDFParse) {
-        throw new Error('PDF parser module is unavailable on the server.');
-      }
-
       parser = new PDFParse({ data: new Uint8Array(dataBuffer) });
       try {
         const result = await parser.getText();
@@ -345,9 +338,72 @@ export class PDFExtractor {
 
       pagesList.sort((a, b) => a.pageNumber - b.pageNumber);
 
+      // Compute repeated top/bottom edge signatures across pages so running headers/footers/page numbers
+      // do not mask scanned pages during low-density detection.
+      const edgeSigCounts = new Map<string, number>();
+      if (pagesList.length >= 2) {
+        for (const p of pagesList) {
+          const lines = (p.text || '')
+            .replace(/\r\n/g, '\n')
+            .replace(/\r/g, '\n')
+            .split('\n')
+            .map((l) => l.trim())
+            .filter((l) => l.length > 0);
+          if (lines.length === 0) continue;
+          const seenOnPage = new Set<string>();
+          for (const edgeLine of [lines[0], lines[lines.length - 1]]) {
+            if (edgeLine && edgeLine.length <= 100) {
+              const sig = edgeLine.replace(/[ \t]+/g, ' ').replace(/\d+/g, '#').toLowerCase();
+              seenOnPage.add(sig);
+            }
+          }
+          seenOnPage.forEach((sig) => edgeSigCounts.set(sig, (edgeSigCounts.get(sig) || 0) + 1));
+        }
+      }
+      const repeatedEdgeThreshold = Math.max(2, Math.ceil(pagesList.length * 0.4));
+      const repeatedEdgeSignatures = new Set<string>();
+      edgeSigCounts.forEach((count, sig) => {
+        if (count >= repeatedEdgeThreshold) {
+          repeatedEdgeSignatures.add(sig);
+        }
+      });
+
+      // Check embedded large images on sparse/borderline pages so mixed PDFs with captions/headers + scanned figures trigger OCR.
+      const largeImagePages = new Set<number>();
+      const imageCheckCandidates = pagesList
+        .filter((p) => (p.text?.replace(/[^a-zA-Z0-9]/g, '').length || 0) < 260)
+        .map((p) => p.pageNumber);
+
+      if (imageCheckCandidates.length > 0 && typeof parser.getImage === 'function') {
+        try {
+          const imgRes = await parser.getImage({
+            partial: imageCheckCandidates,
+            imageThreshold: 120,
+            imageBuffer: false,
+            imageDataUrl: false,
+          });
+          for (const pageImgs of imgRes?.pages || []) {
+            if (Array.isArray(pageImgs?.images) && pageImgs.images.length > 0) {
+              largeImagePages.add(pageImgs.pageNumber);
+            }
+          }
+        } catch (imgErr) {
+          console.warn('[PDFExtractor] Optional image-presence inspection skipped:', imgErr);
+        }
+      }
+
       const totalTextLength = pagesList.reduce((acc, p) => acc + (p.text?.trim()?.length || 0), 0);
       const avgCharsPerPage = totalTextLength / (targetPageCount || 1);
-      const lowDensityPages = pagesList.filter((p) => ocrService.isScannedOrLowDensity(p.text));
+      const lowDensityPages = pagesList.filter((p) =>
+        ocrService.isScannedOrLowDensity(p.text, {
+          hasLargeImage: largeImagePages.has(p.pageNumber),
+          repeatedEdgeSignatures,
+        })
+      );
+      const lowDensityPageSet = new Set(lowDensityPages.map((p) => p.pageNumber));
+      const selectableTextChars = pagesList
+        .filter((p) => !lowDensityPageSet.has(p.pageNumber))
+        .reduce((acc, p) => acc + (p.text?.replace(/[^a-zA-Z0-9]/g, '').length || 0), 0);
       const isPredominantlyScanned =
         totalTextLength < 250 ||
         (avgCharsPerPage < 60 && lowDensityPages.length >= Math.max(1, Math.ceil(targetPageCount * 0.7)));
@@ -370,10 +426,10 @@ export class PDFExtractor {
       }
 
       const ocrTextByPage = new Map<number, string>();
+      const pageOcrErrors = new Map<number, string>();
       if (options?.initialOcrPages && options.initialOcrPages.size > 0) {
-        const lowSet = new Set(lowDensityPages.map((p) => p.pageNumber));
         options.initialOcrPages.forEach((txt, pNum) => {
-          if (lowSet.has(pNum)) {
+          if (lowDensityPageSet.has(pNum)) {
             ocrTextByPage.set(pNum, txt);
           }
         });
@@ -411,9 +467,10 @@ export class PDFExtractor {
           } catch (err: any) {
             if (
               err instanceof AIServiceError &&
-              (err.code === 'GEMINI_API_KEY_MISSING' || err.code === 'GEMINI_API_KEY_INVALID')
+              (err.code === 'GEMINI_API_KEY_MISSING' || err.code === 'GEMINI_API_KEY_INVALID') &&
+              selectableTextChars < 100
             ) {
-              if (isPredominantlyScanned) throw err;
+              throw err;
             }
             lastOcrError = err instanceof Error ? err : new Error(String(err));
             console.warn('Inline scanned PDF OCR note, continuing with batched page OCR:', err?.message || err);
@@ -423,8 +480,8 @@ export class PDFExtractor {
         // Render page images sequentially through a render queue lock to avoid pdfjs-dist canvas state contention,
         // while dispatching up to OCR_CONCURRENCY Gemini Vision requests in parallel to accelerate large scanned books.
         if (remainingOcrPages.length > 0) {
-          const OCR_BATCH_SIZE = 3;
-          const OCR_CONCURRENCY = 3;
+          const OCR_BATCH_SIZE = config.OCR_BATCH_SIZE || 3;
+          const OCR_CONCURRENCY = config.IS_VERCEL ? 2 : 3;
           const totalLowDensity = lowDensityPages.length;
           const alreadyDoneBeforeLoop = totalLowDensity - remainingOcrPages.length;
           let completedOcrTargets = 0;
@@ -479,10 +536,53 @@ export class PDFExtractor {
             }
           };
 
-          const batches: number[][] = [];
+          const retrySinglePage = async (singlePage: number) => {
+            const maxSingleAttempts = 2;
+            let lastSingleErr: unknown = null;
+            for (let attempt = 1; attempt <= maxSingleAttempts; attempt++) {
+              if (ocrTextByPage.has(singlePage)) return;
+              try {
+                await processPageBatch([singlePage]);
+                return;
+              } catch (singleErr: any) {
+                lastSingleErr = singleErr;
+                const isAuthFatal =
+                  singleErr instanceof AIServiceError &&
+                  (singleErr.code === 'GEMINI_API_KEY_MISSING' || singleErr.code === 'GEMINI_API_KEY_INVALID');
+                if (isAuthFatal) {
+                  throw singleErr;
+                }
+                const isRetryable =
+                  !(singleErr instanceof AIServiceError) || singleErr.retryable;
+                if (!isRetryable || attempt >= maxSingleAttempts) {
+                  break;
+                }
+                await new Promise((r) => setTimeout(r, 1200 * attempt));
+              }
+            }
+            const errObj =
+              lastSingleErr instanceof Error
+                ? lastSingleErr
+                : new Error(String(lastSingleErr || 'Single-page OCR failed'));
+            lastOcrError = errObj;
+            pageOcrErrors.set(singlePage, errObj.message);
+            console.warn(
+              `[PDFExtractor] Recording page-level OCR error for "${originalFileName}" page ${singlePage}: ${errObj.message}`
+            );
+          };
+
+          const allBatches: number[][] = [];
           for (let i = 0; i < remainingOcrPages.length; i += OCR_BATCH_SIZE) {
-            batches.push(remainingOcrPages.slice(i, i + OCR_BATCH_SIZE));
+            allBatches.push(remainingOcrPages.slice(i, i + OCR_BATCH_SIZE));
           }
+
+          const maxBatches = options?.maxOcrBatchesPerRun;
+          const hasMoreBatchesAfterRun =
+            typeof maxBatches === 'number' &&
+            Number.isFinite(maxBatches) &&
+            maxBatches > 0 &&
+            allBatches.length > maxBatches;
+          const batches = hasMoreBatchesAfterRun ? allBatches.slice(0, maxBatches) : allBatches;
 
           let nextBatchIdx = 0;
           const workerCount = Math.min(OCR_CONCURRENCY, batches.length);
@@ -496,32 +596,36 @@ export class PDFExtractor {
               try {
                 await processPageBatch(batchPageNums);
               } catch (batchErr: any) {
-                if (
+                const isAuthFatal =
                   batchErr instanceof AIServiceError &&
-                  (batchErr.code === 'GEMINI_API_KEY_MISSING' || batchErr.code === 'GEMINI_API_KEY_INVALID')
-                ) {
+                  (batchErr.code === 'GEMINI_API_KEY_MISSING' || batchErr.code === 'GEMINI_API_KEY_INVALID');
+                if (isAuthFatal && selectableTextChars < 100) {
                   fatalError = batchErr;
                   throw batchErr;
                 }
-
-                // Retry individually if multi-page batch failed
-                if (batchPageNums.length > 1) {
-                  for (const singlePage of batchPageNums) {
-                    if (ocrTextByPage.has(singlePage)) continue;
-                    try {
-                      await processPageBatch([singlePage]);
-                    } catch (singleErr: any) {
-                      const errObj = singleErr instanceof Error ? singleErr : new Error(String(singleErr));
-                      lastOcrError = errObj;
-                      fatalError = errObj;
-                      throw errObj;
-                    }
+                if (isAuthFatal) {
+                  const errMsg = batchErr.message;
+                  lastOcrError = batchErr;
+                  for (const pNum of batchPageNums) {
+                    pageOcrErrors.set(pNum, errMsg);
                   }
-                } else {
-                  const errObj = batchErr instanceof Error ? batchErr : new Error(String(batchErr));
-                  lastOcrError = errObj;
-                  fatalError = errObj;
-                  throw errObj;
+                  continue;
+                }
+
+                // Recover at page granularity so a failure on one page never drops successful sibling pages or aborts the book
+                for (const singlePage of batchPageNums) {
+                  if (ocrTextByPage.has(singlePage)) continue;
+                  try {
+                    await retrySinglePage(singlePage);
+                  } catch (authErr: any) {
+                    if (selectableTextChars < 100) {
+                      fatalError = authErr;
+                      throw authErr;
+                    }
+                    const errObj = authErr instanceof Error ? authErr : new Error(String(authErr));
+                    lastOcrError = errObj;
+                    pageOcrErrors.set(singlePage, errObj.message);
+                  }
                 }
               }
 
@@ -541,36 +645,83 @@ export class PDFExtractor {
 
           const workers = Array.from({ length: workerCount }, () => runWorker());
           await Promise.all(workers);
+
+          if (hasMoreBatchesAfterRun) {
+            if (ocrTextByPage.size === 0 && selectableTextChars < 100 && lastOcrError instanceof AIServiceError) {
+              throw lastOcrError;
+            }
+            const selectableCount = Math.max(0, targetPageCount - totalLowDensity);
+            const processedOcrPages = Math.min(totalLowDensity, ocrTextByPage.size);
+            const processedPages = Math.min(targetPageCount, selectableCount + processedOcrPages);
+            return {
+              completed: false,
+              processedPages,
+              totalPages: targetPageCount,
+              processedOcrPages,
+              totalOcrPages: totalLowDensity,
+              message: `Completed OCR checkpoint (${processedOcrPages}/${totalLowDensity} scanned pages). Continuing next batch...`,
+            };
+          }
         }
 
-        // Verify every low-density page was either transcribed or explicitly marked [BLANK_PAGE]
-        const missingOcrPages = lowDensityPages
-          .map((p) => p.pageNumber)
-          .filter((num) => !ocrTextByPage.has(num));
-        if (missingOcrPages.length > 0) {
-          throw new Error(
-            lastOcrError?.message ||
-              `OCR did not complete for page(s) ${missingOcrPages.join(', ')} of "${originalFileName}".`
-          );
+        // Record any low-density page that neither returned OCR text nor an explicit error yet
+        for (const p of lowDensityPages) {
+          if (!ocrTextByPage.has(p.pageNumber) && !pageOcrErrors.has(p.pageNumber)) {
+            pageOcrErrors.set(
+              p.pageNumber,
+              lastOcrError?.message || `OCR did not produce output for page ${p.pageNumber}.`
+            );
+          }
         }
       }
 
       const extractedPages: ExtractedPage[] = pagesList.map((p) => {
+        const originalText = p.text || '';
+        const recordedError = pageOcrErrors.get(p.pageNumber);
+
         if (ocrTextByPage.has(p.pageNumber)) {
-          const text = ocrTextByPage.get(p.pageNumber) || '';
+          const ocrText = ocrTextByPage.get(p.pageNumber) || '';
+          // Never replace successfully extracted text with empty OCR output
+          if (!ocrText.trim() && originalText.trim().length > 0) {
+            return {
+              pageNumber: p.pageNumber,
+              rawText: originalText,
+              charCount: originalText.length,
+              extractionMethod: 'text',
+            };
+          }
           return {
             pageNumber: p.pageNumber,
-            rawText: text,
-            charCount: text.length,
+            rawText: ocrText,
+            charCount: ocrText.length,
             extractionMethod: 'ocr',
           };
         }
 
-        const raw = p.text || '';
+        if (recordedError) {
+          if (originalText.trim().length > 0) {
+            return {
+              pageNumber: p.pageNumber,
+              rawText: originalText,
+              charCount: originalText.length,
+              extractionMethod: 'text',
+              ocrError: recordedError,
+            };
+          }
+          return {
+            pageNumber: p.pageNumber,
+            rawText: '',
+            charCount: 0,
+            extractionMethod: 'ocr',
+            unreadable: true,
+            ocrError: recordedError,
+          };
+        }
+
         return {
           pageNumber: p.pageNumber,
-          rawText: raw,
-          charCount: raw.length,
+          rawText: originalText,
+          charCount: originalText.length,
           extractionMethod: 'text',
         };
       });
@@ -580,13 +731,16 @@ export class PDFExtractor {
         0
       );
       if (meaningfulChars < 25) {
+        if (lastOcrError instanceof AIServiceError) {
+          throw lastOcrError;
+        }
         throw new Error(
           lastOcrError?.message ||
             `Could not extract readable text from "${originalFileName}". The PDF appears blank, image-only without legible text, or encrypted.`
         );
       }
 
-      return extractedPages;
+      return { completed: true, pages: extractedPages };
     } finally {
       if (parser && typeof parser.destroy === 'function') {
         try {

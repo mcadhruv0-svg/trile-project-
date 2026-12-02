@@ -787,6 +787,21 @@ class PostgresDatabase {
     );
   }
 
+  async requeueContinuationJob(jobId: string, qstashMessageId?: string): Promise<void> {
+    if (!isValidEntityId(jobId)) return;
+    await pgQuery(
+      `UPDATE public.processing_jobs
+       SET status = 'QUEUED',
+           locked_at = NULL,
+           attempts = 0,
+           qstash_message_id = COALESCE($2, qstash_message_id),
+           last_error = NULL,
+           updated_at = NOW()
+       WHERE id = $1`,
+      [jobId, qstashMessageId || null]
+    );
+  }
+
   async completeProcessingJob(jobId: string): Promise<void> {
     await pgQuery(
       `UPDATE public.processing_jobs

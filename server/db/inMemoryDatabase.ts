@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { config } from '../config';
+import { validateEmbeddingVector } from './supabaseClient';
 import {
   ActivityTrendPoint,
   AnalyticsOverviewStats,
@@ -83,12 +84,15 @@ function cosineSimilarity(a: number[], b: number[]): number {
   let normA = 0;
   let normB = 0;
   for (let i = 0; i < len; i++) {
-    dot += a[i] * b[i];
-    normA += a[i] * a[i];
-    normB += b[i] * b[i];
+    const va = a[i];
+    const vb = b[i];
+    if (!Number.isFinite(va) || !Number.isFinite(vb)) continue;
+    dot += va * vb;
+    normA += va * va;
+    normB += vb * vb;
   }
   const denom = Math.sqrt(normA) * Math.sqrt(normB);
-  return denom > 0 ? dot / denom : 0;
+  return denom > 1e-12 ? dot / denom : 0;
 }
 
 interface LocalUserRecord {
@@ -786,6 +790,18 @@ class InMemoryDatabase {
     }
   }
 
+  async requeueContinuationJob(jobId: string, qstashMessageId?: string): Promise<void> {
+    const job = this.jobs.get(jobId);
+    if (job) {
+      job.status = 'QUEUED';
+      job.lockedAt = null;
+      job.attempts = 0;
+      job.lastError = null;
+      if (qstashMessageId) job.qstashMessageId = qstashMessageId;
+      job.updatedAt = new Date().toISOString();
+    }
+  }
+
   async completeProcessingJob(jobId: string): Promise<void> {
     const job = this.jobs.get(jobId);
     if (job) {
@@ -831,6 +847,10 @@ class InMemoryDatabase {
       throw new Error('Chunk count and embedding vector count mismatch.');
     }
 
+    const validatedVectors = vectors.map((vec, idx) =>
+      validateEmbeddingVector(vec, `embedding vector at index ${idx}`)
+    );
+
     for (const [k, v] of this.vectors.entries()) {
       if (v.documentId === documentId) this.vectors.delete(k);
     }
@@ -846,7 +866,7 @@ class InMemoryDatabase {
         documentId,
         userId,
         notebookId,
-        embedding: [...vectors[i]],
+        embedding: validatedVectors[i],
       });
     }
   }

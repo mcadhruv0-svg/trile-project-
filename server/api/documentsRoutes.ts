@@ -4,6 +4,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { config } from '../config';
 import { db, isValidEntityId } from '../db/database';
+import { isLocalInMemoryMode, ServiceConfigError } from '../db/supabaseClient';
 import { isQStashDispatchEnabled, jobQueueService } from '../queue/jobQueueService';
 import { documentProcessor } from '../queue/documentProcessor';
 import { storageService } from '../services/storageService';
@@ -63,8 +64,341 @@ const upload = multer({
   fileFilter,
 });
 
+function normalizeSha256Hash(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim().toLowerCase();
+  return /^[a-f0-9]{64}$/.test(trimmed) ? trimmed : undefined;
+}
+
+async function resolveExistingDuplicateDocument(
+  existing: DocumentRecord,
+  userId: string,
+  res: Response
+) {
+  const defaultProvider = jobQueueService.getDefaultProvider();
+  const isLocalRunner = !isQStashDispatchEnabled() && !config.IS_VERCEL;
+
+  if (existing.status === 'FAILED') {
+    const forceLocalRecover = isLocalRunner && !documentProcessor.isRunningLocally(existing.id);
+    const retryJob = await db.createOrResetRetryJob(
+      existing,
+      defaultProvider,
+      config.JOB_LEASE_TIMEOUT_MS,
+      forceLocalRecover
+    );
+    const dispatch = await jobQueueService.dispatchDocumentJob(existing, retryJob.id);
+    const refreshed = (await db.getDocument(existing.id, userId)) || existing;
+    return res.status(dispatch.completedSynchronously ? 200 : 202).json({
+      success: true,
+      alreadyUploaded: true,
+      documentId: refreshed.id,
+      status: refreshed.status,
+      message: 'Re-queued previously failed upload for processing.',
+      document: refreshed,
+      queueProvider: dispatch.provider,
+    });
+  }
+
+  if (existing.status !== 'COMPLETED') {
+    const latestJob = await db.getLatestProcessingJob(existing.id, userId);
+    const leaseTimestamp = latestJob
+      ? new Date(
+          latestJob.lockedAt || latestJob.updatedAt || latestJob.startedAt || latestJob.createdAt || 0
+        ).getTime()
+      : 0;
+    const isLeaseExpired =
+      !latestJob ||
+      (latestJob.status === 'RUNNING' &&
+        Date.now() - leaseTimestamp > config.JOB_LEASE_TIMEOUT_MS);
+    const isOrphanedLocal = isLocalRunner && !documentProcessor.isRunningLocally(existing.id);
+
+    if (!latestJob || latestJob.status === 'FAILED' || isLeaseExpired || isOrphanedLocal) {
+      const retryJob = await db.createOrResetRetryJob(
+        existing,
+        defaultProvider,
+        config.JOB_LEASE_TIMEOUT_MS,
+        isOrphanedLocal
+      );
+      const dispatch = await jobQueueService.dispatchDocumentJob(existing, retryJob.id);
+      const refreshed = (await db.getDocument(existing.id, userId)) || existing;
+      return res.status(dispatch.completedSynchronously ? 200 : 202).json({
+        success: true,
+        alreadyUploaded: true,
+        documentId: refreshed.id,
+        status: refreshed.status,
+        message: 'Recovered stalled document upload and resumed background processing.',
+        document: refreshed,
+        queueProvider: dispatch.provider,
+      });
+    }
+
+    return res.status(202).json({
+      success: true,
+      alreadyUploaded: true,
+      documentId: existing.id,
+      status: existing.status,
+      message: 'Document upload is already processing in this notebook. Resuming progress tracking.',
+      document: existing,
+    });
+  }
+
+  return res.status(409).json({
+    error: `"${existing.originalFileName}" is already uploaded in this notebook.`,
+    code: 'DUPLICATE_DOCUMENT',
+    existingDocumentId: existing.id,
+  });
+}
+
+/**
+ * POST /api/documents/upload-url
+ * Step 1 of direct large-file upload flow (bypasses Vercel 4.5 MB request body limit):
+ * validates file metadata, checks duplicate SHA-256 hash, and returns a signed Supabase upload URL.
+ */
+documentsRouter.post('/upload-url', async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const userId = req.user!.id;
+    const {
+      notebookId,
+      fileName,
+      mimeType = 'application/octet-stream',
+      fileSize,
+      fileHash,
+    } = req.body || {};
+
+    if (!isValidEntityId(notebookId)) {
+      return res.status(400).json({ error: 'A valid notebookId is required for document upload.' });
+    }
+    if (typeof fileName !== 'string' || !fileName.trim()) {
+      return res.status(400).json({ error: 'fileName is required.' });
+    }
+
+    const numericSize = Number(fileSize);
+    try {
+      storageService.validateFileMeta(fileName.trim(), String(mimeType || ''), numericSize);
+    } catch (validationErr: any) {
+      return res.status(400).json({ error: validationErr?.message || 'Invalid document file.' });
+    }
+
+    const notebook = await db.getNotebook(notebookId.trim(), userId);
+    if (!notebook) {
+      return res.status(404).json({ error: 'Selected notebook not found for your account.' });
+    }
+
+    const normalizedHash = normalizeSha256Hash(fileHash);
+    if (normalizedHash) {
+      const duplicate = await db.findDuplicateDocument(userId, notebook.id, normalizedHash);
+      if (duplicate) {
+        return await resolveExistingDuplicateDocument(duplicate, userId, res);
+      }
+    }
+
+    if (isLocalInMemoryMode()) {
+      return res.json({
+        directUploadSupported: false,
+      });
+    }
+
+    const documentId = `doc_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    const signed = await storageService.createSignedUploadUrl({
+      userId,
+      notebookId: notebook.id,
+      documentId,
+      originalFileName: fileName.trim(),
+      mimeType: String(mimeType || 'application/octet-stream'),
+      fileSize: numericSize,
+    });
+
+    return res.json({
+      directUploadSupported: true,
+      documentId,
+      bucket: signed.bucket,
+      storagePath: signed.storagePath,
+      storageFileName: signed.storageFileName,
+      signedUrl: signed.signedUrl,
+      token: signed.token,
+    });
+  } catch (err: any) {
+    if (err instanceof ServiceConfigError) {
+      return res.status(err.statusCode).json({ error: err.message, code: err.code });
+    }
+    console.error('[DocumentsRoute] /upload-url error:', err);
+    return res.status(500).json({
+      error: err?.message || 'Failed to prepare direct document upload.',
+    });
+  }
+});
+
+/**
+ * POST /api/documents/register
+ * Step 2 of direct large-file upload flow:
+ * verifies object ownership & existence in private Supabase Storage, creates DB + job rows atomically,
+ * and dispatches processing via QStash (Vercel) or persistent local queue (Node).
+ */
+documentsRouter.post('/register', async (req: AuthenticatedRequest, res: Response) => {
+  let verifiedStoragePath: string | null = null;
+  let persistedInDb = false;
+
+  try {
+    const userId = req.user!.id;
+    const {
+      documentId,
+      notebookId,
+      storagePath,
+      storageFileName,
+      fileName,
+      mimeType = 'application/pdf',
+      fileSize,
+      fileHash,
+    } = req.body || {};
+
+    if (!isValidEntityId(documentId) || !isValidEntityId(notebookId)) {
+      return res.status(400).json({ error: 'Valid documentId and notebookId are required.' });
+    }
+    if (typeof fileName !== 'string' || !fileName.trim()) {
+      return res.status(400).json({ error: 'Valid fileName is required.' });
+    }
+    if (typeof storagePath !== 'string' || !storagePath.trim()) {
+      return res.status(400).json({ error: 'Valid storagePath is required.' });
+    }
+
+    const cleanDocId = documentId.trim();
+    const cleanNbId = notebookId.trim();
+    const cleanStoragePath = storagePath.trim();
+    const expectedPrefix = `${userId}/${cleanNbId}/${cleanDocId}/`;
+    if (!cleanStoragePath.startsWith(expectedPrefix) || cleanStoragePath.includes('..')) {
+      return res.status(403).json({
+        error: 'Storage path does not match authenticated user and document ownership.',
+        code: 'FORBIDDEN_STORAGE_PATH',
+      });
+    }
+
+    const numericSize = Number(fileSize);
+    try {
+      storageService.validateFileMeta(fileName.trim(), String(mimeType || ''), numericSize);
+    } catch (validationErr: any) {
+      return res.status(400).json({ error: validationErr?.message || 'Invalid document metadata.' });
+    }
+
+    const notebook = await db.getNotebook(cleanNbId, userId);
+    if (!notebook) {
+      return res.status(404).json({ error: 'Selected notebook not found for your account.' });
+    }
+
+    const normalizedHash = normalizeSha256Hash(fileHash);
+    if (normalizedHash) {
+      const duplicate = await db.findDuplicateDocument(userId, cleanNbId, normalizedHash);
+      if (duplicate) {
+        await storageService.deleteObject(cleanStoragePath).catch(() => {});
+        return await resolveExistingDuplicateDocument(duplicate, userId, res);
+      }
+    }
+
+    const storedCheck = await storageService.verifyObjectExists(cleanStoragePath);
+    if (!storedCheck.exists) {
+      return res.status(400).json({
+        error: 'Uploaded file was not found in private storage. Please retry uploading the document.',
+        code: 'STORAGE_OBJECT_NOT_FOUND',
+      });
+    }
+    verifiedStoragePath = cleanStoragePath;
+
+    const jobId = `job_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    const defaultProvider = jobQueueService.getDefaultProvider();
+
+    const cleanStorageFileName =
+      typeof storageFileName === 'string' && storageFileName.trim()
+        ? storageFileName.trim()
+        : path.posix.basename(cleanStoragePath);
+
+    const newDoc: DocumentRecord = {
+      id: cleanDocId,
+      userId,
+      notebookId: cleanNbId,
+      originalFileName: fileName.trim(),
+      storageFileName: cleanStorageFileName,
+      storagePath: cleanStoragePath,
+      mimeType: String(mimeType || 'application/pdf'),
+      fileSize: storedCheck.size && storedCheck.size > 0 ? storedCheck.size : numericSize,
+      fileHash: normalizedHash,
+      uploadDate: new Date().toISOString(),
+      status: 'UPLOADED',
+      currentStage: 'Document uploaded to private storage',
+      progress: 20,
+      message: 'Upload complete. Queuing document processing job...',
+      processedPages: 0,
+      totalPages: 1,
+      chunkCount: 0,
+      error: null,
+    };
+
+    try {
+      await db.createDocumentWithJob(newDoc, {
+        id: jobId,
+        provider: defaultProvider,
+      });
+      persistedInDb = true;
+    } catch (insertErr: any) {
+      const isUniqueHashViolation =
+        insertErr?.code === '23505' ||
+        insertErr?.constraint === 'idx_documents_unique_file_hash' ||
+        String(insertErr?.message || '').includes('idx_documents_unique_file_hash');
+
+      if (isUniqueHashViolation && normalizedHash) {
+        await storageService.deleteObject(cleanStoragePath).catch(() => {});
+        verifiedStoragePath = null;
+        const racedExisting = await db.findDuplicateDocument(userId, cleanNbId, normalizedHash);
+        if (racedExisting) {
+          return await resolveExistingDuplicateDocument(racedExisting, userId, res);
+        }
+        return res.status(409).json({
+          error: `"${fileName}" is already uploaded in this notebook.`,
+          code: 'DUPLICATE_DOCUMENT',
+        });
+      }
+      throw insertErr;
+    }
+
+    await db.addActivity({
+      id: `act_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      userId,
+      type: 'document',
+      title: `Uploaded ${fileName.trim()}`,
+      subtitle: 'Stored in private bucket & queued for indexing',
+      timestamp: 'Just now',
+      notebookTitle: notebook.title,
+    });
+
+    const dispatch = await jobQueueService.dispatchDocumentJob(newDoc, jobId);
+    const latestDoc = (await db.getDocument(cleanDocId, userId)) || newDoc;
+
+    return res.status(dispatch.completedSynchronously ? 200 : 202).json({
+      success: true,
+      documentId: cleanDocId,
+      status: latestDoc.status,
+      message:
+        latestDoc.status === 'COMPLETED'
+          ? 'Document uploaded and indexed successfully.'
+          : 'Document uploaded successfully. Background processing job started.',
+      document: latestDoc,
+      queueProvider: dispatch.provider,
+    });
+  } catch (err: any) {
+    if (verifiedStoragePath && !persistedInDb) {
+      await storageService.deleteObject(verifiedStoragePath).catch(() => {});
+    }
+    if (err instanceof ServiceConfigError) {
+      return res.status(err.statusCode).json({ error: err.message, code: err.code });
+    }
+    console.error('[DocumentsRoute] /register error:', err);
+    return res.status(500).json({
+      error: err?.message || 'Failed to register uploaded document.',
+    });
+  }
+});
+
 /**
  * POST /api/documents/upload
+ * Direct multipart upload fallback (used for small files or ALLOW_IN_MEMORY_FALLBACK=true local demo).
  * Validates file type/size, prevents duplicates by SHA-256 hash, uploads to private Supabase Storage,
  * records document + processing job atomically in PostgreSQL, and dispatches reliable processing.
  */
@@ -100,82 +434,11 @@ documentsRouter.post('/upload', (req: AuthenticatedRequest, res: Response) => {
 
       const fileHash = crypto.createHash('sha256').update(file.buffer).digest('hex');
       const defaultProvider = jobQueueService.getDefaultProvider();
-      const isLocalRunner = !isQStashDispatchEnabled() && !process.env.VERCEL;
-
-      const respondForExistingDocument = async (existing: DocumentRecord) => {
-        if (existing.status === 'FAILED') {
-          const forceLocalRecover = isLocalRunner && !documentProcessor.isRunningLocally(existing.id);
-          const retryJob = await db.createOrResetRetryJob(
-            existing,
-            defaultProvider,
-            config.JOB_LEASE_TIMEOUT_MS,
-            forceLocalRecover
-          );
-          const dispatch = await jobQueueService.dispatchDocumentJob(existing, retryJob.id);
-          const refreshed = (await db.getDocument(existing.id, userId)) || existing;
-          return res.status(dispatch.completedSynchronously ? 200 : 202).json({
-            success: true,
-            documentId: refreshed.id,
-            status: refreshed.status,
-            message: 'Re-queued previously failed upload for processing.',
-            document: refreshed,
-            queueProvider: dispatch.provider,
-          });
-        }
-
-        if (existing.status !== 'COMPLETED') {
-          const latestJob = await db.getLatestProcessingJob(existing.id, userId);
-          const leaseTimestamp = latestJob
-            ? new Date(
-                latestJob.lockedAt || latestJob.updatedAt || latestJob.startedAt || latestJob.createdAt || 0
-              ).getTime()
-            : 0;
-          const isLeaseExpired =
-            !latestJob ||
-            (latestJob.status === 'RUNNING' &&
-              Date.now() - leaseTimestamp > config.JOB_LEASE_TIMEOUT_MS);
-          const isOrphanedLocal =
-            isLocalRunner && !documentProcessor.isRunningLocally(existing.id);
-
-          if (!latestJob || latestJob.status === 'FAILED' || isLeaseExpired || isOrphanedLocal) {
-            const retryJob = await db.createOrResetRetryJob(
-              existing,
-              defaultProvider,
-              config.JOB_LEASE_TIMEOUT_MS,
-              isOrphanedLocal
-            );
-            const dispatch = await jobQueueService.dispatchDocumentJob(existing, retryJob.id);
-            const refreshed = (await db.getDocument(existing.id, userId)) || existing;
-            return res.status(dispatch.completedSynchronously ? 200 : 202).json({
-              success: true,
-              documentId: refreshed.id,
-              status: refreshed.status,
-              message: 'Recovered stalled document upload and resumed background processing.',
-              document: refreshed,
-              queueProvider: dispatch.provider,
-            });
-          }
-
-          return res.status(202).json({
-            success: true,
-            documentId: existing.id,
-            status: existing.status,
-            message: 'Document upload is already processing in this notebook. Resuming progress tracking.',
-            document: existing,
-          });
-        }
-
-        return res.status(409).json({
-          error: `"${existing.originalFileName}" is already uploaded in this notebook.`,
-          code: 'DUPLICATE_DOCUMENT',
-          existingDocumentId: existing.id,
-        });
-      };
 
       // Duplicate document check per (user, notebook, fileHash)
       const duplicate = await db.findDuplicateDocument(userId, rawNotebookId, fileHash);
       if (duplicate) {
-        return await respondForExistingDocument(duplicate);
+        return await resolveExistingDuplicateDocument(duplicate, userId, res);
       }
 
       const documentId = `doc_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
@@ -232,7 +495,7 @@ documentsRouter.post('/upload', (req: AuthenticatedRequest, res: Response) => {
           }
           const racedExisting = await db.findDuplicateDocument(userId, rawNotebookId, fileHash);
           if (racedExisting) {
-            return await respondForExistingDocument(racedExisting);
+            return await resolveExistingDuplicateDocument(racedExisting, userId, res);
           }
           return res.status(409).json({
             error: `"${file.originalname}" is already uploaded in this notebook.`,
@@ -269,6 +532,9 @@ documentsRouter.post('/upload', (req: AuthenticatedRequest, res: Response) => {
     } catch (routeErr: any) {
       if (uploadedStoragePath && !persistedInDb) {
         await storageService.deleteObject(uploadedStoragePath).catch(() => {});
+      }
+      if (routeErr instanceof ServiceConfigError) {
+        return res.status(routeErr.statusCode).json({ error: routeErr.message, code: routeErr.code });
       }
       console.error('Upload route error:', routeErr);
       return res.status(500).json({

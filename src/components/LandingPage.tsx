@@ -154,7 +154,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 <div className="text-xs font-semibold text-slate-700 mb-2 flex items-center justify-between">
                   <span>Sources (3 PDFs)</span>
                   <span className="text-[10px] text-emerald-600 bg-emerald-50 px-1.5 py-0.5 rounded font-mono">
-                    FAISS Ready
+                    pgvector Ready
                   </span>
                 </div>
                 <div className="space-y-2">
@@ -257,7 +257,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 )}
 
                 <div className="pt-3 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-400">
-                  <span>FastAPI Backend-Ready • Grounded RAG Pipeline</span>
+                  <span>Express & pgvector Ready • Grounded RAG Pipeline</span>
                   <button
                     onClick={onViewDemo}
                     className="text-blue-600 font-semibold hover:underline inline-flex items-center gap-1"

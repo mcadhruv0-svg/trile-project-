@@ -1,17 +1,28 @@
 import express, { Request, Response } from 'express';
 import { AuthenticatedRequest, extractBearerToken, requireAuth } from '../middleware/authMiddleware';
 import { db, isValidEntityId } from '../db/database';
-import { getSupabaseAdmin, isLocalInMemoryMode } from '../db/supabaseClient';
+import {
+  getMissingServerEnvVars,
+  getSupabaseAdmin,
+  isLocalInMemoryMode,
+  isSupabaseBackendConfigured,
+} from '../db/supabaseClient';
 import { inMemoryDb } from '../db/inMemoryDatabase';
 import { storageService } from '../services/storageService';
 
 export const workspaceRouter = express.Router();
 
 // ============================================================================
-// LOCAL IN-MEMORY AUTH ROUTES (ACTIVE WHEN SUPABASE IS UNCONFIGURED)
+// LOCAL IN-MEMORY AUTH ROUTES (ONLY ACTIVE WITH ALLOW_IN_MEMORY_FALLBACK=true)
 // ============================================================================
 workspaceRouter.post('/auth/login', (req: Request, res: Response) => {
   if (!isLocalInMemoryMode()) {
+    if (!isSupabaseBackendConfigured()) {
+      return res.status(503).json({
+        error: `Supabase authentication and database are not configured on this server (missing: ${getMissingServerEnvVars().join(', ')}).`,
+        code: 'SUPABASE_NOT_CONFIGURED',
+      });
+    }
     return res.status(400).json({ error: 'Use Supabase Auth when cloud persistence is configured.' });
   }
   const { email, password } = req.body || {};
@@ -24,6 +35,12 @@ workspaceRouter.post('/auth/login', (req: Request, res: Response) => {
 
 workspaceRouter.post('/auth/register', (req: Request, res: Response) => {
   if (!isLocalInMemoryMode()) {
+    if (!isSupabaseBackendConfigured()) {
+      return res.status(503).json({
+        error: `Supabase authentication and database are not configured on this server (missing: ${getMissingServerEnvVars().join(', ')}).`,
+        code: 'SUPABASE_NOT_CONFIGURED',
+      });
+    }
     return res.status(400).json({ error: 'Use Supabase Auth when cloud persistence is configured.' });
   }
   const { name, email, password, degree, semester, university } = req.body || {};

@@ -1,4 +1,5 @@
 import express, { Request, Response } from 'express';
+import { config } from '../config';
 import { getQStashReceiver } from '../queue/jobQueueService';
 import { documentProcessor } from '../queue/documentProcessor';
 import { extractBearerToken, requireAuth, AuthenticatedRequest } from '../middleware/authMiddleware';
@@ -16,7 +17,12 @@ jobsRouter.post('/process-document', async (req: Request, res: Response) => {
     const upstashSignature = req.headers['upstash-signature'] as string | undefined;
     const receiver = getQStashReceiver();
 
-    if (upstashSignature && receiver) {
+    if (upstashSignature) {
+      if (!receiver) {
+        return res.status(503).json({
+          error: 'QStash webhook signature received, but QSTASH_CURRENT_SIGNING_KEY is not configured on the server.',
+        });
+      }
       const rawBody = (req as any).rawBody || JSON.stringify(req.body || {});
       const isValid = await receiver
         .verify({
@@ -33,7 +39,9 @@ jobsRouter.post('/process-document', async (req: Request, res: Response) => {
       const bearer = extractBearerToken(req.headers.authorization);
       if (!bearer) {
         return res.status(401).json({
-          error: 'Unauthorized job execution trigger. Missing QStash signature or user authorization.',
+          error: config.IS_VERCEL
+            ? 'Unauthorized job trigger. Missing Upstash QStash signature or user Bearer authorization.'
+            : 'Unauthorized job execution trigger. Missing QStash signature or user authorization.',
         });
       }
 

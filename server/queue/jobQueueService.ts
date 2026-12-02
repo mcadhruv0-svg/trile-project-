@@ -32,7 +32,7 @@ export function getQStashReceiver(): Receiver | null {
 export class JobQueueService {
   getDefaultProvider(): 'qstash' | 'inline' | 'local' {
     if (isQStashDispatchEnabled()) return 'qstash';
-    if (process.env.VERCEL) return 'inline';
+    if (config.IS_VERCEL) return 'inline';
     return 'local';
   }
 
@@ -41,7 +41,7 @@ export class JobQueueService {
    * when the local Node process restarted or crashed.
    */
   async recoverInterruptedLocalJobs(): Promise<number> {
-    if (process.env.VERCEL || isQStashDispatchEnabled()) {
+    if (config.IS_VERCEL || isQStashDispatchEnabled()) {
       return 0;
     }
 
@@ -61,31 +61,54 @@ export class JobQueueService {
     return recovered.length;
   }
 
+  private async publishQStashJob(
+    doc: DocumentRecord,
+    jobId: string,
+    isContinuation: boolean = false
+  ): Promise<string | undefined> {
+    const client = new Client({ token: config.QSTASH_TOKEN });
+    const callbackUrl = `${config.APP_URL.replace(/\/$/, '')}/api/jobs/process-document`;
+
+    const published = await client.publishJSON({
+      url: callbackUrl,
+      body: {
+        documentId: doc.id,
+        jobId,
+        userId: doc.userId,
+        notebookId: doc.notebookId,
+        continuation: isContinuation,
+      },
+      retries: 3,
+      ...(isContinuation ? { delay: 1 } : {}),
+    });
+
+    const msgId = (published as any)?.messageId;
+    await db.updateJobProviderRef(jobId, 'qstash', msgId);
+    return msgId;
+  }
+
+  /**
+   * Publishes the next resumable batch continuation webhook via Upstash QStash.
+   */
+  async dispatchContinuationJob(doc: DocumentRecord, jobId: string): Promise<string | undefined> {
+    if (!isQStashDispatchEnabled()) {
+      throw new Error(
+        'Multi-batch serverless OCR requires Upstash QStash configuration (QSTASH_TOKEN, QSTASH_CURRENT_SIGNING_KEY, QSTASH_NEXT_SIGNING_KEY, and HTTPS APP_URL).'
+      );
+    }
+    return this.publishQStashJob(doc, jobId, true);
+  }
+
   /**
    * Dispatches a document ingestion job reliably:
    * 1. On Vercel/Production with Upstash QStash configured -> publishes signed webhook job to QStash (3 retries).
-   * 2. On Vercel without QStash -> processes synchronously inside the request so serverless termination never drops work.
+   * 2. On Vercel without QStash -> rejects oversized files (> 4 MB) clearly, or processes small text documents inline.
    * 3. On persistent local Node server without QStash -> executes managed async job tracked in `processing_jobs`.
    */
   async dispatchDocumentJob(doc: DocumentRecord, jobId: string): Promise<QueueDispatchResult> {
     if (isQStashDispatchEnabled()) {
       try {
-        const client = new Client({ token: config.QSTASH_TOKEN });
-        const callbackUrl = `${config.APP_URL.replace(/\/$/, '')}/api/jobs/process-document`;
-
-        const published = await client.publishJSON({
-          url: callbackUrl,
-          body: {
-            documentId: doc.id,
-            jobId,
-            userId: doc.userId,
-            notebookId: doc.notebookId,
-          },
-          retries: 3,
-        });
-
-        const msgId = (published as any)?.messageId;
-        await db.updateJobProviderRef(jobId, 'qstash', msgId);
+        const msgId = await this.publishQStashJob(doc, jobId, false);
         return {
           provider: 'qstash',
           completedSynchronously: false,
@@ -106,7 +129,22 @@ export class JobQueueService {
       }
     }
 
-    if (process.env.VERCEL) {
+    if (config.IS_VERCEL) {
+      if (doc.fileSize > 4 * 1024 * 1024) {
+        const qstashErrMsg =
+          'Documents larger than 4 MB in Vercel production require Upstash QStash background queue configuration (QSTASH_TOKEN, QSTASH_CURRENT_SIGNING_KEY, APP_URL).';
+        await db.failProcessingJob(jobId, qstashErrMsg).catch(() => {});
+        await db
+          .updateDocument(doc.id, {
+            status: 'FAILED',
+            currentStage: 'Background Queue Required',
+            message: 'QStash environment variables are required on Vercel for large documents.',
+            error: qstashErrMsg,
+          })
+          .catch(() => {});
+        throw new Error(qstashErrMsg);
+      }
+
       await db.updateJobProviderRef(jobId, 'inline');
       await documentProcessor.processDocument(doc.id);
       return {

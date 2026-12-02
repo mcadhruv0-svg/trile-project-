@@ -404,8 +404,10 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
                     </p>
                   )}
                   <p className="text-[11px] text-amber-800">
-                    Add your project credentials using <span className="font-mono">.env.example</span> and run{' '}
-                    <span className="font-mono">supabase/migrations/001_initial_schema.sql</span> in your Supabase SQL Editor.
+                    Configure credentials in <span className="font-mono">.env</span> (local) or Vercel Project Environment Variables using{' '}
+                    <span className="font-mono">.env.example</span>, and run{' '}
+                    <span className="font-mono">supabase/migrations/001_initial_schema.sql</span> +{' '}
+                    <span className="font-mono">002_question_sets.sql</span> in your Supabase SQL Editor.
                   </p>
                 </div>
               </div>

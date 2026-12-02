@@ -146,7 +146,10 @@ export class LocalSemanticEmbeddingService implements IEmbeddingService {
       return Array.from(vec);
     }
 
-    const words = tokenizeAcademicText(text);
+    let words = tokenizeAcademicText(text);
+    if (words.length === 0) {
+      words = text.toLowerCase().match(/[a-z0-9_#$+-]+/g) || [];
+    }
     if (words.length === 0) {
       return Array.from(vec);
     }

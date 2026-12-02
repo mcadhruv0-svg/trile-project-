@@ -15,27 +15,31 @@ export class ServiceConfigError extends Error {
 
 let cachedSupabaseAdmin: SupabaseClient | null = null;
 let cachedPool: Pool | null = null;
+let warnedPoolerPort = false;
 
 export function getMissingServerEnvVars(): string[] {
   const missing: string[] = [];
+  const supaUrlUpper = (config.SUPABASE_URL || '').toUpperCase();
+  const serviceKeyUpper = (config.SUPABASE_SERVICE_ROLE_KEY || '').toUpperCase();
+  const dbUrlUpper = (config.DATABASE_URL || '').toUpperCase();
   if (
     !config.SUPABASE_URL ||
     !/^https?:\/\//i.test(config.SUPABASE_URL) ||
-    config.SUPABASE_URL.includes('YOUR_PROJECT_REF')
+    supaUrlUpper.includes('YOUR_PROJECT_REF')
   ) {
     missing.push('SUPABASE_URL');
   }
   if (
     !config.SUPABASE_SERVICE_ROLE_KEY ||
-    config.SUPABASE_SERVICE_ROLE_KEY.includes('YOUR_SUPABASE_SERVICE_ROLE_KEY') ||
+    serviceKeyUpper.includes('YOUR_SUPABASE_SERVICE_ROLE_KEY') ||
     config.SUPABASE_SERVICE_ROLE_KEY.startsWith('sb_publishable_')
   ) {
     missing.push('SUPABASE_SERVICE_ROLE_KEY');
   }
   if (
     !config.DATABASE_URL ||
-    config.DATABASE_URL.includes('YOUR_PROJECT_REF') ||
-    config.DATABASE_URL.includes('YOUR_DB_PASSWORD')
+    dbUrlUpper.includes('YOUR_PROJECT_REF') ||
+    dbUrlUpper.includes('YOUR_DB_PASSWORD')
   ) {
     missing.push('DATABASE_URL');
   }
@@ -46,22 +50,16 @@ export function isSupabaseBackendConfigured(): boolean {
   return getMissingServerEnvVars().length === 0;
 }
 
+/**
+ * In-memory fallback is strictly disabled in production and on Vercel.
+ * Locally, it only activates if explicitly opted-in via ALLOW_IN_MEMORY_FALLBACK=true
+ * and Supabase environment variables are not configured.
+ */
 export function isLocalInMemoryMode(): boolean {
-  return !isSupabaseBackendConfigured();
-}
-
-function createMockPgPool(): Pool {
-  console.warn('[AI Studio] PostgreSQL not configured — using in-memory/mock pool');
-  return {
-    query: async () => ({ rows: [], rowCount: 0 } as any),
-    connect: async () =>
-      ({
-        query: async () => ({ rows: [], rowCount: 0 } as any),
-        release: () => {},
-      } as any),
-    on: () => ({} as any),
-    end: async () => {},
-  } as unknown as Pool;
+  if (config.IS_VERCEL || config.IS_PRODUCTION) {
+    return false;
+  }
+  return config.ALLOW_IN_MEMORY_FALLBACK && !isSupabaseBackendConfigured();
 }
 
 export function getSupabaseAdmin(): SupabaseClient {
@@ -76,11 +74,11 @@ export function getSupabaseAdmin(): SupabaseClient {
     !config.SUPABASE_URL ||
     !/^https?:\/\//i.test(config.SUPABASE_URL) ||
     !config.SUPABASE_SERVICE_ROLE_KEY ||
-    config.SUPABASE_URL.includes('YOUR_PROJECT_REF') ||
-    config.SUPABASE_SERVICE_ROLE_KEY.includes('YOUR_SUPABASE_SERVICE_ROLE_KEY')
+    config.SUPABASE_URL.toUpperCase().includes('YOUR_PROJECT_REF') ||
+    config.SUPABASE_SERVICE_ROLE_KEY.toUpperCase().includes('YOUR_SUPABASE_SERVICE_ROLE_KEY')
   ) {
     throw new ServiceConfigError(
-      'Supabase server credentials (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY) are not configured. Complete Supabase setup and add them to your server environment variables.',
+      `Supabase server credentials are missing or invalid (${getMissingServerEnvVars().join(', ')}). Configure your Supabase project environment variables before continuing.`,
       'SUPABASE_NOT_CONFIGURED'
     );
   }
@@ -98,20 +96,50 @@ export function getSupabaseAdmin(): SupabaseClient {
   return cachedSupabaseAdmin;
 }
 
-function buildPgPoolConfig(connectionString: string) {
+function resolveSslOptions(connectionString: string) {
   const isLocal =
     connectionString.includes('localhost') ||
     connectionString.includes('127.0.0.1');
-  const ssl = isLocal ? undefined : { rejectUnauthorized: false };
+  if (isLocal) {
+    return undefined;
+  }
+  if (config.DATABASE_SSL_CA) {
+    return {
+      ca: config.DATABASE_SSL_CA.replace(/\\n/g, '\n'),
+      rejectUnauthorized: true,
+    };
+  }
+  return {
+    rejectUnauthorized: config.DATABASE_SSL_REJECT_UNAUTHORIZED,
+  };
+}
+
+function buildPgPoolConfig(connectionString: string) {
+  const ssl = resolveSslOptions(connectionString);
+  const max = config.IS_VERCEL ? 2 : 10;
+  const idleTimeoutMillis = config.IS_VERCEL ? 10000 : 20000;
+  const connectionTimeoutMillis = 10000;
+
+  if (
+    config.IS_VERCEL &&
+    !warnedPoolerPort &&
+    connectionString.includes(':5432') &&
+    connectionString.includes('supabase')
+  ) {
+    warnedPoolerPort = true;
+    console.warn(
+      '[Database] DATABASE_URL appears to use port 5432 on Vercel. For serverless deployments, Supabase Supavisor Transaction Pooler (port 6543, pooler.supabase.com) is strongly recommended.'
+    );
+  }
 
   try {
     // Verify standard URL parsing first
     new URL(connectionString);
     return {
       connectionString,
-      max: process.env.VERCEL ? 5 : 10,
-      idleTimeoutMillis: 20000,
-      connectionTimeoutMillis: 10000,
+      max,
+      idleTimeoutMillis,
+      connectionTimeoutMillis,
       ssl,
     };
   } catch {
@@ -134,45 +162,41 @@ function buildPgPoolConfig(connectionString: string) {
         host,
         port: portStr ? parseInt(portStr, 10) : 5432,
         database: safeDecode(database),
-        max: process.env.VERCEL ? 5 : 10,
-        idleTimeoutMillis: 20000,
-        connectionTimeoutMillis: 10000,
+        max,
+        idleTimeoutMillis,
+        connectionTimeoutMillis,
         ssl,
       };
     }
 
     return {
       connectionString,
-      max: process.env.VERCEL ? 5 : 10,
-      idleTimeoutMillis: 20000,
-      connectionTimeoutMillis: 10000,
+      max,
+      idleTimeoutMillis,
+      connectionTimeoutMillis,
       ssl,
     };
   }
 }
 
 export function getPgPool(): Pool {
+  const dbUrlUpper = (config.DATABASE_URL || '').toUpperCase();
   if (
     !config.DATABASE_URL ||
-    config.DATABASE_URL.includes('YOUR_PROJECT_REF') ||
-    config.DATABASE_URL.includes('YOUR_DB_PASSWORD')
+    dbUrlUpper.includes('YOUR_PROJECT_REF') ||
+    dbUrlUpper.includes('YOUR_DB_PASSWORD')
   ) {
-    if (!cachedPool) {
-      cachedPool = createMockPgPool();
-    }
-    return cachedPool;
+    throw new ServiceConfigError(
+      'DATABASE_URL is missing or contains a placeholder value. Configure your Supabase PostgreSQL connection string.',
+      'SUPABASE_NOT_CONFIGURED'
+    );
   }
 
   if (!cachedPool) {
-    try {
-      cachedPool = new Pool(buildPgPoolConfig(config.DATABASE_URL));
-      cachedPool.on('error', (err) => {
-        console.error('[PostgreSQL Pool Error]', err);
-      });
-    } catch (err) {
-      console.warn('[PostgreSQL Pool Init Fallback]', err);
-      cachedPool = createMockPgPool();
-    }
+    cachedPool = new Pool(buildPgPoolConfig(config.DATABASE_URL));
+    cachedPool.on('error', (err) => {
+      console.error('[PostgreSQL Pool Error]', err);
+    });
   }
 
   return cachedPool;
@@ -206,13 +230,30 @@ export async function withTransaction<T>(fn: (client: PoolClient) => Promise<T>)
   }
 }
 
-export function formatVectorLiteral(vector: number[]): string {
+export function validateEmbeddingVector(vector: number[], label: string = 'vector'): number[] {
   if (!Array.isArray(vector) || vector.length !== config.DEFAULT_EMBEDDING_DIM) {
     throw new Error(
-      `Expected ${config.DEFAULT_EMBEDDING_DIM}-dimensional vector, got length ${vector?.length ?? 0}.`
+      `Expected ${config.DEFAULT_EMBEDDING_DIM}-dimensional ${label}, got length ${vector?.length ?? 0}.`
     );
   }
-  const sanitized = vector.map((n) => (Number.isFinite(n) ? Number(n.toFixed(8)) : 0));
+  let normSq = 0;
+  const sanitized = new Array<number>(vector.length);
+  for (let i = 0; i < vector.length; i++) {
+    const val = vector[i];
+    if (!Number.isFinite(val)) {
+      throw new Error(`Invalid non-finite component at index ${i} in ${label}.`);
+    }
+    normSq += val * val;
+    sanitized[i] = Number(val.toFixed(8));
+  }
+  if (normSq <= 1e-12) {
+    throw new Error(`Refusing to store empty or zero-valued ${label}.`);
+  }
+  return sanitized;
+}
+
+export function formatVectorLiteral(vector: number[]): string {
+  const sanitized = validateEmbeddingVector(vector, 'embedding vector');
   return `[${sanitized.join(',')}]`;
 }
 
@@ -221,7 +262,15 @@ export async function testDatabaseConnection(): Promise<{ ok: boolean; pgvectorE
     return {
       ok: false,
       pgvectorEnabled: false,
-      error: 'Running in local in-memory mode (DATABASE_URL not configured)',
+      error: 'Running in explicit local demo fallback mode (ALLOW_IN_MEMORY_FALLBACK=true)',
+    };
+  }
+  const missing = getMissingServerEnvVars();
+  if (missing.length > 0) {
+    return {
+      ok: false,
+      pgvectorEnabled: false,
+      error: `Missing server configuration: ${missing.join(', ')}`,
     };
   }
   try {

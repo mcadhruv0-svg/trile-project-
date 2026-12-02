@@ -1,15 +1,16 @@
 /**
  * Enhanced OCR & Document Transcription Service
  * Deep multimodal transcription for scanned textbooks, handwritten student notebooks,
- * lecture notes, diagrams, and math formulas using Gemini 3.8 Flash Vision.
+ * lecture notes, diagrams, and math formulas using Gemini Vision.
  */
 
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import {
   AIServiceError,
-  GEMINI_OCR_MODELS,
   classifyGeminiError,
   getGeminiClientOrThrow,
+  getGeminiOcrModels,
+  getRetryDelayMs,
 } from './aiClient';
 
 export interface OCRResult {
@@ -21,6 +22,11 @@ export interface OCRResult {
 export interface PdfPageImageInput {
   pageNumber: number;
   imageBuffer: Buffer;
+}
+
+export interface ScannedDetectionContext {
+  hasLargeImage?: boolean;
+  repeatedEdgeSignatures?: Set<string>;
 }
 
 const BLANK_PAGE_MARKER = /^\[?BLANK_PAGE\]?$/i;
@@ -37,7 +43,7 @@ export class OCRService {
     const cfg: Record<string, any> = {
       abortSignal: AbortSignal.timeout(timeoutMs),
     };
-    if (modelName === 'gemini-4-hydrogen') {
+    if (modelName.startsWith('gemini-4-')) {
       cfg.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
     }
     return cfg;
@@ -67,30 +73,145 @@ export class OCRService {
     };
   }
 
-  private normalizeOcrText(raw: string): string {
+  private parseOcrPageContent(raw: string): {
+    text: string;
+    isExplicitBlank: boolean;
+    hasContent: boolean;
+  } {
     const trimmed = (raw || '').trim();
-    if (!trimmed || BLANK_PAGE_MARKER.test(trimmed)) {
-      return '';
+    if (!trimmed) {
+      return { text: '', isExplicitBlank: false, hasContent: false };
     }
-    return trimmed;
+    if (BLANK_PAGE_MARKER.test(trimmed)) {
+      return { text: '', isExplicitBlank: true, hasContent: true };
+    }
+    return { text: trimmed, isExplicitBlank: false, hasContent: true };
+  }
+
+  private normalizeOcrText(raw: string): string {
+    return this.parseOcrPageContent(raw).text;
+  }
+
+  private normalizeEdgeSignature(line: string): string {
+    return line
+      .trim()
+      .replace(/[ \t]+/g, ' ')
+      .replace(/\d+/g, '#')
+      .toLowerCase();
+  }
+
+  private stripBoilerplateForDensityCheck(
+    pageText: string,
+    repeatedEdgeSignatures?: Set<string>
+  ): string {
+    if (!pageText) return '';
+    const lines = pageText
+      .replace(/\r\n/g, '\n')
+      .replace(/\r/g, '\n')
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0);
+
+    const meaningfulLines = lines.filter((line, idx) => {
+      const isEdge = idx <= 1 || idx >= lines.length - 2;
+
+      // PDF parser page markers e.g. "-- 3 of 120 --"
+      if (/^--\s*\d+\s+of\s+\d+\s*--$/i.test(line)) {
+        return false;
+      }
+      // Standalone page numbers or Roman numerals at page edges
+      if (
+        isEdge &&
+        (/^(?:page\s*)?\d{1,4}(?:\s*(?:of|\/)\s*\d{1,4})?$/i.test(line) ||
+          /^[-–—]\s*\d{1,4}\s*[-–—]$/.test(line) ||
+          /^[ivxlcdm]{1,6}$/i.test(line))
+      ) {
+        return false;
+      }
+      // Common watermarks / copyright / circulation footers
+      if (
+        /^(?:all rights reserved|confidential|internal circulation only|internal use only|do not distribute|draft|watermark|sample copy|copyright\s*©?.*)$/i.test(
+          line
+        )
+      ) {
+        return false;
+      }
+      // Repeated running headers/footers detected across the PDF
+      if (isEdge && repeatedEdgeSignatures && repeatedEdgeSignatures.size > 0) {
+        const sig = this.normalizeEdgeSignature(line);
+        if (repeatedEdgeSignatures.has(sig)) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    return meaningfulLines.join(' ').trim();
+  }
+
+  private isPermanentGlobalError(classified: AIServiceError): boolean {
+    return (
+      classified.code === 'GEMINI_API_KEY_MISSING' ||
+      classified.code === 'GEMINI_API_KEY_INVALID' ||
+      classified.code === 'GEMINI_INVALID_REQUEST'
+    );
+  }
+
+  private recordModelFailure(modelName: string, classified: AIServiceError): void {
+    if (classified.statusCode === 404) {
+      this.modelCooldowns.set(modelName, Date.now() + 5 * 60_000);
+      return;
+    }
+    const defaultCooldown =
+      classified.code === 'GEMINI_RATE_LIMIT'
+        ? 12_000
+        : classified.code === 'GEMINI_UNAVAILABLE'
+        ? 10_000
+        : 6_000;
+    const cooldownMs = classified.retryAfterMs
+      ? Math.min(30_000, Math.max(defaultCooldown, classified.retryAfterMs))
+      : defaultCooldown;
+    this.modelCooldowns.set(modelName, Date.now() + cooldownMs);
   }
 
   /**
    * Evaluates whether a page or document requires multimodal OCR/Handwriting transcription.
+   * Ignores repeated running headers/footers, page numbers, and watermarks so scanned pages
+   * stamped with headers/footers still receive OCR, and factors in image presence.
    */
-  isScannedOrLowDensity(pageText: string): boolean {
-    if (!pageText || pageText.trim().length < 40) {
-      return true;
-    }
-
-    const alphanumericCount = (pageText.match(/[a-zA-Z0-9]/g) || []).length;
-    if (alphanumericCount < 20) {
+  isScannedOrLowDensity(pageText: string, context?: ScannedDetectionContext): boolean {
+    if (!pageText || !pageText.trim()) {
       return true;
     }
 
     // High proportion of unknown/garbage symbols indicates binary scan or poor PDF encoding
-    const symbolRatio = (pageText.match(/[\ufffd\x00-\x08\x0e-\x1f]/g) || []).length / (pageText.length || 1);
+    const symbolRatio =
+      (pageText.match(/[\ufffd\x00-\x08\x0e-\x1f]/g) || []).length / (pageText.length || 1);
     if (symbolRatio > 0.05) {
+      return true;
+    }
+
+    const stripped = this.stripBoilerplateForDensityCheck(
+      pageText,
+      context?.repeatedEdgeSignatures
+    );
+    if (stripped.length < 50) {
+      return true;
+    }
+
+    const alphanumericCount = (stripped.match(/[a-zA-Z0-9]/g) || []).length;
+    if (alphanumericCount < 30) {
+      return true;
+    }
+
+    const wordCount = (stripped.match(/[a-zA-Z]{2,}/g) || []).length;
+    if (wordCount < 6) {
+      return true;
+    }
+
+    // If a large embedded raster image is present and selectable text is sparse (e.g., caption + header),
+    // treat as mixed/scanned page requiring Vision OCR.
+    if (context?.hasLargeImage && (alphanumericCount < 160 || wordCount < 25)) {
       return true;
     }
 
@@ -112,8 +233,10 @@ export class OCRService {
 
     const base64Data = imageBuffer.toString('base64');
     const safeMime = mimeType || 'image/jpeg';
-    const candidateModels = GEMINI_OCR_MODELS;
-    const now = Date.now();
+    const candidateModels = getGeminiOcrModels();
+    const MAX_PASSES = 3;
+    const TIME_BUDGET_MS = 65_000;
+    const startTime = Date.now();
 
     const prompt =
       `You are an expert handwriting recognition and academic document analysis engine.\n` +
@@ -127,54 +250,72 @@ export class OCRService {
       `6. Output verbatim, high-quality academic study content without adding conversational filler or inventing unseen text.`;
 
     let lastError: unknown = null;
+    let lastRetryAfterMs: number | undefined;
 
-    for (const modelName of candidateModels) {
-      const cooldownUntil = this.modelCooldowns.get(modelName) || 0;
-      if (now < cooldownUntil) {
-        continue;
+    for (let pass = 0; pass < MAX_PASSES; pass++) {
+      if (Date.now() - startTime >= TIME_BUDGET_MS) break;
+
+      if (pass > 0) {
+        const delayMs = getRetryDelayMs(pass - 1, 1000, lastRetryAfterMs, 15_000);
+        if (Date.now() - startTime + delayMs > TIME_BUDGET_MS) break;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
       }
 
-      try {
-        const response: any = await client.models.generateContent({
-          model: modelName,
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                {
-                  inlineData: {
-                    mimeType: safeMime,
-                    data: base64Data,
-                  },
-                },
-                { text: prompt },
-              ],
-            },
-          ],
-          config: this.buildOcrConfig(modelName, 30000),
-        });
+      const now = Date.now();
+      const readyModels = candidateModels.filter((m) => now >= (this.modelCooldowns.get(m) || 0));
+      const modelsToTry = readyModels.length > 0 ? readyModels : candidateModels;
+      let sawRetryableFailure = false;
 
-        const { text: rawOut } = this.extractResponseInfo(response);
-        const outputText = this.normalizeOcrText(rawOut);
-        if (outputText.length > 10) {
-          return [
-            {
-              pageNumber: 1,
-              text: outputText,
-            },
-          ];
+      for (const modelName of modelsToTry) {
+        try {
+          const response: any = await client.models.generateContent({
+            model: modelName,
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: safeMime,
+                      data: base64Data,
+                    },
+                  },
+                  { text: prompt },
+                ],
+              },
+            ],
+            config: this.buildOcrConfig(modelName, 30000),
+          });
+
+          const { text: rawOut } = this.extractResponseInfo(response);
+          const parsed = this.parseOcrPageContent(rawOut);
+          if (parsed.hasContent && !parsed.isExplicitBlank && parsed.text.length > 10) {
+            return [
+              {
+                pageNumber: 1,
+                text: parsed.text,
+              },
+            ];
+          }
+          // Try next fallback model if output was empty/unusable
+        } catch (err: any) {
+          lastError = err;
+          const classified = classifyGeminiError(err);
+          if (this.isPermanentGlobalError(classified)) {
+            throw classified;
+          }
+          if (classified.retryAfterMs) {
+            lastRetryAfterMs = Math.max(lastRetryAfterMs || 0, classified.retryAfterMs);
+          }
+          if (classified.retryable) {
+            sawRetryableFailure = true;
+          }
+          this.recordModelFailure(modelName, classified);
         }
-      } catch (err: any) {
-        lastError = err;
-        const classified = classifyGeminiError(err);
-        if (
-          classified.code === 'GEMINI_API_KEY_MISSING' ||
-          classified.code === 'GEMINI_API_KEY_INVALID'
-        ) {
-          throw classified;
-        }
-        const isUnavailable = classified.code === 'GEMINI_UNAVAILABLE' || classified.code === 'GEMINI_RATE_LIMIT';
-        this.modelCooldowns.set(modelName, Date.now() + (isUnavailable ? 20000 : 10000));
+      }
+
+      if (!sawRetryableFailure) {
+        break;
       }
     }
 
@@ -198,9 +339,11 @@ export class OCRService {
       return null;
     }
 
-    const candidateModels = GEMINI_OCR_MODELS;
-    const now = Date.now();
+    const candidateModels = getGeminiOcrModels();
     const base64Data = pdfBuffer.toString('base64');
+    const MAX_PASSES = 3;
+    const TIME_BUDGET_MS = 75_000;
+    const startTime = Date.now();
 
     const prompt =
       `You are an advanced academic handwriting and scanned document transcription engine.\n` +
@@ -223,65 +366,80 @@ export class OCRService {
       `Do not omit page numbers or fabricate content not visible in the document.`;
 
     let lastError: unknown = null;
+    let lastRetryAfterMs: number | undefined;
 
-    for (const modelName of candidateModels) {
-      const cooldownUntil = this.modelCooldowns.get(modelName) || 0;
-      if (now < cooldownUntil) {
-        continue;
+    for (let pass = 0; pass < MAX_PASSES; pass++) {
+      if (Date.now() - startTime >= TIME_BUDGET_MS) break;
+
+      if (pass > 0) {
+        const delayMs = getRetryDelayMs(pass - 1, 1200, lastRetryAfterMs, 15_000);
+        if (Date.now() - startTime + delayMs > TIME_BUDGET_MS) break;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
       }
 
-      try {
-        const response: any = await client.models.generateContent({
-          model: modelName,
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                {
-                  inlineData: {
-                    mimeType: 'application/pdf',
-                    data: base64Data,
+      const now = Date.now();
+      const readyModels = candidateModels.filter((m) => now >= (this.modelCooldowns.get(m) || 0));
+      const modelsToTry = readyModels.length > 0 ? readyModels : candidateModels;
+      let sawRetryableFailure = false;
+
+      for (const modelName of modelsToTry) {
+        try {
+          const response: any = await client.models.generateContent({
+            model: modelName,
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'application/pdf',
+                      data: base64Data,
+                    },
                   },
-                },
-                { text: prompt },
-              ],
-            },
-          ],
-          config: this.buildOcrConfig(modelName, 40000),
-        });
+                  { text: prompt },
+                ],
+              },
+            ],
+            config: this.buildOcrConfig(modelName, 40000),
+          });
 
-        const { text: outputText } = this.extractResponseInfo(response);
-        if (outputText.length > 20) {
-          const pageRegex = /===\s*Page\s*(\d+)\s*===([\s\S]*?)(?====\s*Page\s*\d+\s*===|$)/gi;
-          const pages: { pageNumber: number; text: string }[] = [];
-          let match: RegExpExecArray | null;
+          const { text: outputText } = this.extractResponseInfo(response);
+          if (outputText.length > 20) {
+            const pageRegex = /===\s*Page\s*(\d+)\s*===([\s\S]*?)(?====\s*Page\s*\d+\s*===|$)/gi;
+            const pages: { pageNumber: number; text: string }[] = [];
+            let match: RegExpExecArray | null;
 
-          while ((match = pageRegex.exec(outputText)) !== null) {
-            const pageNum = parseInt(match[1], 10);
-            const content = this.normalizeOcrText(match[2] || '');
-            if (!isNaN(pageNum) && pageNum > 0) {
-              pages.push({ pageNumber: pageNum, text: content });
+            while ((match = pageRegex.exec(outputText)) !== null) {
+              const pageNum = parseInt(match[1], 10);
+              const parsed = this.parseOcrPageContent(match[2] || '');
+              if (!isNaN(pageNum) && pageNum > 0 && parsed.hasContent) {
+                pages.push({ pageNumber: pageNum, text: parsed.text });
+              }
+            }
+
+            if (pages.length > 0) {
+              return pages;
             }
           }
-
-          if (pages.length > 0) {
-            return pages;
+          // HTTP 200 with empty/unusable markers: continue to next fallback model rather than breaking prematurely
+        } catch (err: any) {
+          lastError = err;
+          const classified = classifyGeminiError(err);
+          if (this.isPermanentGlobalError(classified)) {
+            throw classified;
           }
+          if (classified.retryAfterMs) {
+            lastRetryAfterMs = Math.max(lastRetryAfterMs || 0, classified.retryAfterMs);
+          }
+          if (classified.retryable) {
+            sawRetryableFailure = true;
+          }
+          this.recordModelFailure(modelName, classified);
         }
-        // Primary model responded HTTP 200 without complete === Page N === markers (e.g. RECITATION);
-        // let batched page OCR handle per-page fallback quickly instead of blocking 40s on fallback model.
+      }
+
+      if (!sawRetryableFailure) {
         break;
-      } catch (err: any) {
-        lastError = err;
-        const classified = classifyGeminiError(err);
-        if (
-          classified.code === 'GEMINI_API_KEY_MISSING' ||
-          classified.code === 'GEMINI_API_KEY_INVALID'
-        ) {
-          throw classified;
-        }
-        const isUnavailable = classified.code === 'GEMINI_UNAVAILABLE' || classified.code === 'GEMINI_RATE_LIMIT';
-        this.modelCooldowns.set(modelName, Date.now() + (isUnavailable ? 20000 : 10000));
       }
     }
 
@@ -299,7 +457,7 @@ export class OCRService {
   private async extractSinglePageStudyNotesFallback(
     page: PdfPageImageInput,
     docName: string
-  ): Promise<string | null> {
+  ): Promise<{ text: string; isExplicitBlank: boolean } | null> {
     const client = this.getClientOrThrow();
     const parts: any[] = [
       {
@@ -317,7 +475,7 @@ export class OCRService {
       },
     ];
 
-    for (const modelName of GEMINI_OCR_MODELS) {
+    for (const modelName of getGeminiOcrModels()) {
       try {
         const response: any = await client.models.generateContent({
           model: modelName,
@@ -325,20 +483,19 @@ export class OCRService {
           config: this.buildOcrConfig(modelName, 30000),
         });
         const { text: outputText, finishReason, blockReason } = this.extractResponseInfo(response);
-        if (outputText) {
-          return this.normalizeOcrText(outputText);
+        const parsed = this.parseOcrPageContent(outputText);
+        if (parsed.hasContent) {
+          return { text: parsed.text, isExplicitBlank: parsed.isExplicitBlank };
         }
         console.warn(
           `[OCR Fallback] Empty response for "${docName}" page ${page.pageNumber} on ${modelName} (finishReason=${finishReason || 'none'}, blockReason=${blockReason || 'none'})`
         );
       } catch (err: any) {
         const classified = classifyGeminiError(err);
-        if (
-          classified.code === 'GEMINI_API_KEY_MISSING' ||
-          classified.code === 'GEMINI_API_KEY_INVALID'
-        ) {
+        if (this.isPermanentGlobalError(classified)) {
           throw classified;
         }
+        this.recordModelFailure(modelName, classified);
       }
     }
 
@@ -397,35 +554,43 @@ export class OCRService {
     });
 
     const MAX_TRANSIENT_PASSES = 4;
+    const TIME_BUDGET_MS = 85_000;
+    const startTime = Date.now();
     let lastError: unknown = null;
+    let lastRetryAfterMs: number | undefined;
     let batchMatched = false;
     let sawEmptyModelResponse = false;
     let lastFinishReason = '';
 
     for (let pass = 0; pass < MAX_TRANSIENT_PASSES && !batchMatched; pass++) {
+      if (Date.now() - startTime >= TIME_BUDGET_MS) break;
+
+      const ocrModels = getGeminiOcrModels();
       const now = Date.now();
-      const nonCooledModels = GEMINI_OCR_MODELS.filter(
+      const nonCooledModels = ocrModels.filter(
         (m) => now >= (this.modelCooldowns.get(m) || 0)
       );
 
       if (pass > 0 || nonCooledModels.length === 0) {
-        let waitMs = pass === 1 ? 1200 : pass === 2 ? 3000 : 6000;
+        let waitMs = getRetryDelayMs(Math.max(0, pass - 1), 1200, lastRetryAfterMs, 15_000);
         if (nonCooledModels.length === 0) {
           const earliestReady = Math.min(
-            ...GEMINI_OCR_MODELS.map((m) => this.modelCooldowns.get(m) || 0)
+            ...ocrModels.map((m) => this.modelCooldowns.get(m) || 0)
           );
           const remaining = Math.max(0, earliestReady - now);
-          waitMs = Math.min(12000, Math.max(waitMs, remaining + 200));
+          waitMs = Math.min(15_000, Math.max(waitMs, remaining + 200));
         }
+        if (Date.now() - startTime + waitMs > TIME_BUDGET_MS) break;
         await new Promise((resolve) => setTimeout(resolve, waitMs));
       }
 
       const checkNow = Date.now();
-      const readyModels = GEMINI_OCR_MODELS.filter(
+      const readyModels = ocrModels.filter(
         (m) => checkNow >= (this.modelCooldowns.get(m) || 0)
       );
       const candidateModels =
-        readyModels.length > 0 ? readyModels : [...GEMINI_OCR_MODELS];
+        readyModels.length > 0 ? readyModels : ocrModels;
+      let sawRetryableFailureInPass = false;
 
       for (const modelName of candidateModels) {
         try {
@@ -442,8 +607,8 @@ export class OCRService {
             console.warn(
               `[OCR] Empty response from ${modelName} for "${docName}" pages [${pageNumbers.join(',')}] (finishReason=${finishReason || 'none'}, blockReason=${blockReason || 'none'})`
             );
-            // Content filter / RECITATION / empty STOP on HTTP 200: immediately split batch or run single-page study-note fallback
-            break;
+            // Try the next supported fallback model on empty HTTP 200 rather than breaking early
+            continue;
           }
 
           const pageSet = new Set(pageNumbers);
@@ -454,47 +619,49 @@ export class OCRService {
           while ((match = pageRegex.exec(outputText)) !== null) {
             const pageNum = parseInt(match[1], 10);
             if (pageSet.has(pageNum)) {
-              result.set(pageNum, this.normalizeOcrText(match[2] || ''));
-              matchedCount++;
+              const parsed = this.parseOcrPageContent(match[2] || '');
+              if (parsed.hasContent) {
+                result.set(pageNum, parsed.text);
+                matchedCount++;
+              }
             }
           }
 
           // Single-page batch fallback if model omitted the === Page N === header
           if (matchedCount === 0 && pages.length === 1) {
-            result.set(pages[0].pageNumber, this.normalizeOcrText(outputText));
-            return result;
+            const parsedSingle = this.parseOcrPageContent(outputText);
+            if (parsedSingle.hasContent) {
+              result.set(pages[0].pageNumber, parsedSingle.text);
+              return result;
+            }
           }
 
           if (matchedCount > 0) {
             batchMatched = true;
             break;
           }
+
+          // Output lacked usable page markers: try next fallback model
+          sawEmptyModelResponse = true;
+          lastFinishReason = finishReason || 'UNPARSABLE_PAGE_MARKERS';
         } catch (err: any) {
           lastError = err;
           const classified = classifyGeminiError(err);
-          if (
-            classified.code === 'GEMINI_API_KEY_MISSING' ||
-            classified.code === 'GEMINI_API_KEY_INVALID'
-          ) {
+          if (this.isPermanentGlobalError(classified)) {
             throw classified;
           }
-          const cooldownMs =
-            classified.code === 'GEMINI_RATE_LIMIT'
-              ? 12000
-              : classified.code === 'GEMINI_UNAVAILABLE'
-              ? 10000
-              : 6000;
-          this.modelCooldowns.set(modelName, Date.now() + cooldownMs);
+          if (classified.retryAfterMs) {
+            lastRetryAfterMs = Math.max(lastRetryAfterMs || 0, classified.retryAfterMs);
+          }
+          if (classified.retryable) {
+            sawRetryableFailureInPass = true;
+          }
+          this.recordModelFailure(modelName, classified);
         }
       }
 
-      if (!batchMatched && lastError) {
-        const classified = classifyGeminiError(lastError);
-        if (!classified.retryable) {
-          break;
-        }
-      } else if (!batchMatched && !lastError) {
-        // Models responded with empty text rather than transient 503/429; try single-page/study-note fallback below
+      if (!batchMatched && !sawRetryableFailureInPass) {
+        // Non-retryable or empty responses across all tried models -> move to omitted/study-note fallback
         break;
       }
     }
@@ -524,14 +691,9 @@ export class OCRService {
 
     // Fallback when a single page returned empty verbatim output (e.g. RECITATION/SAFETY/OTHER block)
     if (pages.length === 1 && (sawEmptyModelResponse || !lastError)) {
-      const studyNotesText = await this.extractSinglePageStudyNotesFallback(pages[0], docName);
-      if (studyNotesText !== null) {
-        result.set(pages[0].pageNumber, studyNotesText);
-        return result;
-      }
-      // If Gemini responded cleanly across models with zero text and no block/API error, treat as non-extractable visual/blank page rather than discarding the whole book
-      if (lastFinishReason === 'STOP') {
-        result.set(pages[0].pageNumber, '');
+      const studyNotes = await this.extractSinglePageStudyNotesFallback(pages[0], docName);
+      if (studyNotes !== null) {
+        result.set(pages[0].pageNumber, studyNotes.text);
         return result;
       }
     }
@@ -542,7 +704,8 @@ export class OCRService {
         `OCR failed for pages ${pageNumbers[0]}–${pageNumbers[pageNumbers.length - 1]} of "${docName}": ${classified.message}`,
         classified.statusCode,
         classified.code,
-        classified.retryable
+        classified.retryable,
+        classified.retryAfterMs
       );
     }
 

@@ -15,9 +15,10 @@ import { tokenizeAcademicText } from './embeddingService';
 import { retriever } from './retriever';
 import {
   AIServiceError,
-  GEMINI_TEXT_MODELS,
   classifyGeminiError,
   getGeminiClientOrThrow,
+  getGeminiTextModels,
+  getRetryDelayMs,
 } from './aiClient';
 
 export type GeneratedQuestionType = QuestionType;
@@ -995,16 +996,26 @@ export class QuestionService {
     const timeoutMs = Math.min(75000, Math.max(30000, 28000 + requestedCount * 1600 + complexityBonus));
 
     const MAX_RETRY_PASSES = 2;
+    const TIME_BUDGET_MS = Math.max(45_000, timeoutMs + 20_000);
+    const startTime = Date.now();
+    const models = getGeminiTextModels();
     let lastError: AIServiceError | null = null;
+    let lastRetryAfterMs: number | undefined;
 
     for (let pass = 0; pass <= MAX_RETRY_PASSES; pass++) {
+      if (Date.now() - startTime >= TIME_BUDGET_MS) break;
+
       if (pass > 0) {
-        const expDelay = retryBaseDelayMs * Math.pow(2, pass - 1);
-        const jitter = Math.floor(Math.random() * Math.max(25, Math.round(retryBaseDelayMs * 0.35)));
-        await new Promise((resolve) => setTimeout(resolve, expDelay + jitter));
+        const delayMs = getRetryDelayMs(pass - 1, retryBaseDelayMs, lastRetryAfterMs, 15_000);
+        if (Date.now() - startTime + delayMs > TIME_BUDGET_MS) break;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
       }
 
-      for (const modelName of GEMINI_TEXT_MODELS) {
+      let sawRetryableInPass = false;
+
+      for (const modelName of models) {
+        if (Date.now() - startTime >= TIME_BUDGET_MS) break;
+
         try {
           const genConfig: Record<string, any> = {
             systemInstruction,
@@ -1013,7 +1024,7 @@ export class QuestionService {
             abortSignal: AbortSignal.timeout(timeoutMs),
           };
 
-          if (modelName === 'gemini-4-hydrogen') {
+          if (modelName.startsWith('gemini-4-')) {
             genConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
           } else {
             genConfig.temperature = 0.25;
@@ -1033,11 +1044,26 @@ export class QuestionService {
           const classified = classifyGeminiError(err);
           lastError = classified;
 
-          // Fail fast on authentication / invalid-request errors
-          if (!classified.retryable) {
+          // Fail fast only on global auth / malformed-request errors; allow 404 model fallback
+          if (
+            classified.code === 'GEMINI_API_KEY_MISSING' ||
+            classified.code === 'GEMINI_API_KEY_INVALID' ||
+            classified.code === 'GEMINI_INVALID_REQUEST'
+          ) {
             throw classified;
           }
+
+          if (classified.retryAfterMs) {
+            lastRetryAfterMs = Math.max(lastRetryAfterMs || 0, classified.retryAfterMs);
+          }
+          if (classified.retryable) {
+            sawRetryableInPass = true;
+          }
         }
+      }
+
+      if (!sawRetryableInPass) {
+        break;
       }
     }
 

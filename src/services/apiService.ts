@@ -643,7 +643,7 @@ class ApiService {
     return {
       clientConfigured,
       serverConfigured: false,
-      localMode: !clientConfigured,
+      localMode: false,
       missingClientVars,
       missingServerVars: [],
       databaseConnected: false,
@@ -814,7 +814,12 @@ class ApiService {
         if (!res.ok || !data?.token) {
           return {
             success: false,
-            code: data?.code === 'INVALID_CREDENTIALS' ? 'INVALID_CREDENTIALS' : 'BACKEND_ERROR',
+            code:
+              data?.code === 'SUPABASE_NOT_CONFIGURED'
+                ? 'CONFIG_ERROR'
+                : data?.code === 'INVALID_CREDENTIALS'
+                ? 'INVALID_CREDENTIALS'
+                : 'BACKEND_ERROR',
             error: data?.error || 'Invalid email or password.',
           };
         }
@@ -1950,6 +1955,21 @@ class ApiService {
   // DOCUMENT UPLOAD, STORAGE SIGNED URLS, RETRY & VECTOR RAG
   // ============================================================
 
+  private async computeFileSha256Hex(file: File): Promise<string | undefined> {
+    try {
+      if (typeof window === 'undefined' || !window.crypto?.subtle) {
+        return undefined;
+      }
+      const buffer = await file.arrayBuffer();
+      const digest = await window.crypto.subtle.digest('SHA-256', buffer);
+      return Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+    } catch {
+      return undefined;
+    }
+  }
+
   async uploadDocumentToBackend(
     file: File,
     notebookId: string,
@@ -1966,78 +1986,187 @@ class ApiService {
     signal?: AbortSignal
   ): Promise<{ documentId: string; document: DocumentItem }> {
     this.requireActiveUserId();
-    const formData = new FormData();
-    formData.append('file', file);
-    formData.append('notebookId', notebookId);
 
     if (onStatusUpdate) {
       onStatusUpdate({
-        stage: 'Uploading document to server',
-        progress: 10,
-        message: 'Streaming file to private Supabase Storage...',
+        stage: 'Preparing secure upload',
+        progress: 8,
+        message: 'Checking file fingerprint and preparing storage transfer...',
         status: 'UPLOADING',
       });
     }
 
-    let uploadData: any = null;
-    let lastError: ApiError | null = null;
+    const fileHash = await this.computeFileSha256Hex(file);
+    if (signal?.aborted) {
+      throw new DOMException('Upload aborted by user', 'AbortError');
+    }
 
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (signal?.aborted) {
-        throw new DOMException('Upload aborted by user', 'AbortError');
+    let uploadData: any = null;
+    let useLegacyMultipartFallback = false;
+
+    if (isSupabaseClientConfigured()) {
+      const urlRes = await this.authFetch('/api/documents/upload-url', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          notebookId,
+          fileName: file.name,
+          mimeType: file.type || 'application/octet-stream',
+          fileSize: file.size,
+          fileHash,
+        }),
+        signal,
+      });
+
+      if (!urlRes.ok) {
+        throw await this.parseErrorResponse(urlRes, 'Unable to initialize document upload.');
       }
-      try {
-        const uploadRes = await this.authFetch('/api/documents/upload', {
+
+      const urlPayload = await urlRes.json().catch(() => null);
+      if (urlPayload?.documentId && urlPayload?.alreadyUploaded) {
+        uploadData = urlPayload;
+      } else if (urlPayload?.directUploadSupported && urlPayload?.signedUrl && urlPayload?.token) {
+        if (onStatusUpdate) {
+          onStatusUpdate({
+            stage: 'Uploading directly to private storage',
+            progress: 14,
+            message: 'Streaming file directly to private Supabase Storage...',
+            status: 'UPLOADING',
+          });
+        }
+
+        const supabase = getSupabaseClient();
+        const { error: storageUploadError } = await supabase.storage
+          .from(urlPayload.bucket || 'studyai-documents')
+          .uploadToSignedUrl(urlPayload.storagePath, urlPayload.token, file, {
+            contentType: file.type || 'application/octet-stream',
+          });
+
+        if (signal?.aborted) {
+          throw new DOMException('Upload aborted by user', 'AbortError');
+        }
+
+        if (storageUploadError) {
+          throw new ApiError(
+            `Storage upload failed: ${storageUploadError.message || 'Could not upload file to bucket.'}`,
+            'STORAGE_UPLOAD_ERROR',
+            true
+          );
+        }
+
+        if (onStatusUpdate) {
+          onStatusUpdate({
+            stage: 'Registering document & queuing pipeline',
+            progress: 18,
+            message: 'Verifying upload and starting document indexing...',
+            status: 'UPLOADING',
+          });
+        }
+
+        const regRes = await this.authFetch('/api/documents/register', {
           method: 'POST',
-          body: formData,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            documentId: urlPayload.documentId,
+            notebookId,
+            storagePath: urlPayload.storagePath,
+            storageFileName: urlPayload.storageFileName,
+            fileName: file.name,
+            mimeType: file.type || 'application/octet-stream',
+            fileSize: file.size,
+            fileHash,
+          }),
           signal,
         });
 
-        if (uploadRes.ok) {
-          const rawText = await uploadRes.clone().text().catch(() => '');
-          let parsedOk: any = null;
-          if (rawText) {
-            try {
-              parsedOk = JSON.parse(rawText);
-            } catch {
-              parsedOk = null;
-            }
-          }
-          if (parsedOk && typeof parsedOk === 'object' && parsedOk.documentId) {
-            uploadData = parsedOk;
-            break;
-          }
+        if (!regRes.ok) {
+          throw await this.parseErrorResponse(regRes, 'Failed to register uploaded document.');
         }
 
-        lastError = await this.parseErrorResponse(uploadRes, 'Document upload failed.');
-        if (!lastError.retryable || attempt === 1) {
-          throw lastError;
-        }
-        await new Promise((r) => setTimeout(r, 600));
-      } catch (err: any) {
-        if (signal?.aborted || err?.name === 'AbortError') {
+        uploadData = await regRes.json().catch(() => null);
+      } else {
+        useLegacyMultipartFallback = true;
+      }
+    } else {
+      useLegacyMultipartFallback = true;
+    }
+
+    if (useLegacyMultipartFallback && !uploadData) {
+      const formData = new FormData();
+      formData.append('file', file);
+      formData.append('notebookId', notebookId);
+
+      if (onStatusUpdate) {
+        onStatusUpdate({
+          stage: 'Uploading document to server',
+          progress: 12,
+          message: 'Streaming file to backend storage...',
+          status: 'UPLOADING',
+        });
+      }
+
+      let lastError: ApiError | null = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (signal?.aborted) {
           throw new DOMException('Upload aborted by user', 'AbortError');
         }
-        if (err instanceof ApiError && !err.retryable) {
-          throw err;
-        }
-        lastError =
-          err instanceof ApiError
-            ? err
-            : new ApiError(err?.message || 'Unable to reach document upload server.', 'NETWORK_ERROR', true);
-        if (attempt === 0) {
+        try {
+          const uploadRes = await this.authFetch('/api/documents/upload', {
+            method: 'POST',
+            body: formData,
+            signal,
+          });
+
+          if (uploadRes.ok) {
+            const rawText = await uploadRes.clone().text().catch(() => '');
+            let parsedOk: any = null;
+            if (rawText) {
+              try {
+                parsedOk = JSON.parse(rawText);
+              } catch {
+                parsedOk = null;
+              }
+            }
+            if (parsedOk && typeof parsedOk === 'object' && parsedOk.documentId) {
+              uploadData = parsedOk;
+              break;
+            }
+          }
+
+          lastError = await this.parseErrorResponse(uploadRes, 'Document upload failed.');
+          if (!lastError.retryable || attempt === 1) {
+            throw lastError;
+          }
           await new Promise((r) => setTimeout(r, 600));
+        } catch (err: any) {
+          if (signal?.aborted || err?.name === 'AbortError') {
+            throw new DOMException('Upload aborted by user', 'AbortError');
+          }
+          if (err instanceof ApiError && !err.retryable) {
+            throw err;
+          }
+          lastError =
+            err instanceof ApiError
+              ? err
+              : new ApiError(err?.message || 'Unable to reach document upload server.', 'NETWORK_ERROR', true);
+          if (attempt === 0) {
+            await new Promise((r) => setTimeout(r, 600));
+          }
         }
+      }
+
+      if (!uploadData && lastError) {
+        throw lastError;
       }
     }
 
     if (!uploadData || !uploadData.documentId) {
-      throw lastError || new ApiError('Document upload failed on the server. Please retry.', 'UPLOAD_FAILED', true);
+      throw new ApiError('Document upload failed on the server. Please retry.', 'UPLOAD_FAILED', true);
     }
 
     const documentId = uploadData.documentId;
 
-    // If synchronous processing already finished (e.g. Vercel inline fallback)
+    // If synchronous processing already finished
     if (uploadData.status === 'COMPLETED' && uploadData.document) {
       const completedDoc = mapServerDocumentToItem(uploadData.document);
       if (onStatusUpdate) {

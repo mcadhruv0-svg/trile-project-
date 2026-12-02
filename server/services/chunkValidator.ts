@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { config } from '../config';
 import { DocumentChunk } from '../db/models';
 
@@ -38,14 +39,15 @@ export class ChunkValidator {
         continue;
       }
 
-      // 4. Check for duplicate content using normalized hash
-      const simpleHash = text.slice(0, 150).toLowerCase().replace(/\s+/g, ' ');
-      if (seenHashes.has(simpleHash)) {
+      // 4. Deduplicate only exact full normalized content using SHA-256
+      const normalizedFull = text.toLowerCase().replace(/\s+/g, ' ').trim();
+      const contentHash = crypto.createHash('sha256').update(normalizedFull).digest('hex');
+      if (seenHashes.has(contentHash)) {
         reasons.push({ chunkId: chunk.id, reason: 'Duplicate chunk content detected' });
         continue;
       }
 
-      seenHashes.add(simpleHash);
+      seenHashes.add(contentHash);
       validChunks.push(chunk);
     }
 

@@ -14,8 +14,6 @@ import {
   CheckCircle2,
   Trash2,
   AlertTriangle,
-  Download,
-  FolderArchive,
 } from 'lucide-react';
 import { StudentProfile } from '../types';
 
@@ -184,27 +182,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <span>Dark Mode</span>
           </button>
         </div>
-      </div>
-
-      {/* Project Source Code Export & Download (ZIP) */}
-      <div className="bg-white p-6 rounded-2xl border border-blue-200/90 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2 mb-1">
-            <FolderArchive className="w-4 h-4 text-blue-600" />
-            <h4 className="text-sm font-bold text-slate-900">Project Source Code & Offline Package (ZIP)</h4>
-          </div>
-          <p className="text-xs text-slate-500 max-w-lg">
-            Download the complete source code archive of this application including the full-stack server, RAG ingestion pipeline, vector store, React 19 UI, and setup instructions.
-          </p>
-        </div>
-        <a
-          href="/api/download-zip"
-          download="study-ai-rag-project.zip"
-          className="px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-semibold transition-all flex items-center justify-center gap-2 shadow-xs shrink-0 cursor-pointer active:scale-98"
-        >
-          <Download className="w-4 h-4" />
-          <span>Download Project ZIP</span>
-        </a>
       </div>
 
       {/* Database & Data Clean Card */}

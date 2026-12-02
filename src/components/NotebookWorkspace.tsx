@@ -165,6 +165,7 @@ export const NotebookWorkspace: React.FC<NotebookWorkspaceProps> = ({
     minAiCreatedAtMs: number;
   } | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [answerScope, setAnswerScope] = useState<'auto' | 'sources' | 'general'>('auto');
   const [savedQuestionSets, setSavedQuestionSets] = useState<QuestionSetRecord[]>([]);
   const [isLoadingSavedSets, setIsLoadingSavedSets] = useState<boolean>(false);
   const [savedSetsError, setSavedSetsError] = useState<string | null>(null);
@@ -419,7 +420,8 @@ export const NotebookWorkspace: React.FC<NotebookWorkspaceProps> = ({
         targetNotebookId,
         trimmedQuery,
         undefined,
-        conversationHistory
+        conversationHistory,
+        answerScope
       );
 
       if (activeNotebookIdRef.current !== targetNotebookId) return;
@@ -1041,7 +1043,13 @@ export const NotebookWorkspace: React.FC<NotebookWorkspaceProps> = ({
             {isTyping && (
               <div className="flex items-center gap-2 text-xs text-[#64748B] pl-11">
                 <Loader2 className="w-3.5 h-3.5 animate-spin text-[#2563EB]" />
-                <span>{hasReadyDocs ? 'Searching your sources...' : 'Thinking...'}</span>
+                <span>
+                  {answerScope === 'general'
+                    ? 'Thinking...'
+                    : answerScope === 'sources' || hasReadyDocs
+                    ? 'Searching your sources...'
+                    : 'Thinking...'}
+                </span>
               </div>
             )}
 
@@ -1080,6 +1088,42 @@ export const NotebookWorkspace: React.FC<NotebookWorkspaceProps> = ({
 
           {/* Chat Input Container (Matches Editorial Template) */}
           <div className="bg-white p-4 sm:p-5 border-t border-[#E2E8F0] shrink-0">
+            <div className="mx-auto max-w-3xl mb-2.5 flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex items-center gap-1 rounded-lg bg-[#F1F5F9] p-0.5 border border-[#E2E8F0]">
+                {(
+                  [
+                    { id: 'auto', label: 'Auto' },
+                    { id: 'sources', label: 'My Sources Only' },
+                    { id: 'general', label: 'General Knowledge' },
+                  ] as const
+                ).map((opt) => {
+                  const active = answerScope === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setAnswerScope(opt.id)}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-white text-[#2563EB] shadow-2xs border border-[#E2E8F0]'
+                          : 'text-[#64748B] hover:text-[#0F172A]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <span className="text-[10px] text-[#64748B]">
+                {answerScope === 'sources'
+                  ? 'Strictly grounded in uploaded notebook documents'
+                  : answerScope === 'general'
+                  ? 'General AI explanations without notebook sources'
+                  : hasReadyDocs
+                  ? 'Uses uploaded sources when relevant'
+                  : 'General help until documents are ready'}
+              </span>
+            </div>
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -1091,7 +1135,13 @@ export const NotebookWorkspace: React.FC<NotebookWorkspaceProps> = ({
                 type="text"
                 value={inputValue}
                 onChange={(e) => setInputValue(e.target.value)}
-                placeholder="Ask anything about your study material (e.g. 'What is 2NF?')..."
+                placeholder={
+                  answerScope === 'sources'
+                    ? 'Ask strictly about your uploaded documents...'
+                    : answerScope === 'general'
+                    ? 'Ask any general study or coding question...'
+                    : "Ask anything about your study material (e.g. 'What is 2NF?')..."
+                }
                 className="w-full rounded-2xl border border-[#E2E8F0] bg-[#F8FAFC] py-3.5 pl-5 pr-14 text-xs sm:text-sm text-[#0F172A] focus:border-[#2563EB] focus:outline-none focus:ring-1 focus:ring-[#2563EB] transition-all placeholder:text-[#94A3B8]"
               />
               <button

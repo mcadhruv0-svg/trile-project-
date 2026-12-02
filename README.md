@@ -1,129 +1,75 @@
-# StudyAI — AI Student Learning & Exam Preparation Assistant (RAG Pipeline)
+# StudyAI — AI Student Learning & Exam Preparation Assistant
 
-An intelligent full-stack Retrieval-Augmented Generation (RAG) platform tailored for students, MCA/B.Tech coursework, and academic exam preparation.
+A full-stack Retrieval-Augmented Generation (RAG) study assistant combining **NotebookLM-style grounded document Q&A with page citations** and **ChatGPT-style natural conversational tutoring**, built with React, Express, PostgreSQL (`pgvector`), Supabase Auth/Storage, and Google Gemini.
 
----
-
-## 🌟 Key Features
-
-1. **Multi-Format Document Ingestion & RAG Pipeline**:
-   - Supports **PDF (.pdf)**, **Word Documents (.doc, .docx)**, **Handwritten Notes & Diagrams (PNG, JPG, WEBP)**, and **Text/Markdown (.txt, .md)**.
-   - Page-by-page extraction, text cleaning, structural heading detection, and semantic chunking (500–800 tokens with 15% overlap).
-   - High-precision OCR fallback powered by Gemini Vision for handwritten notebooks and scanned textbook diagrams.
-   - Dense vector embeddings with hybrid search and dynamic thresholding.
-
-2. **Interactive Study Notebooks**:
-   - Organize materials by academic course modules (e.g., *MCA-201 DBMS*, *Operating Systems*, *Data Structures*).
-   - Course cards with quick actions: "Let's Learn", practice tests, search filtering, and document counters.
-
-3. **Grounded AI Academic Tutor**:
-   - Multi-turn conversation strictly grounded in the student's uploaded notes, textbooks, and syllabus.
-   - Precise academic citations: document name, page numbers, section headers, and confidence scores.
-
-4. **Exam Generator & Testing Suite**:
-   - Auto-generates MCQs, short answers, long-form theory questions, and viva voce flashcards directly from indexed notes.
-   - Interactive timed exam mode with instant scoring, topic-by-topic diagnostic breakdown, and targeted revision recommendations.
-
-5. **Smart Concept Summaries**:
-   - High-yield chapter summaries, core architectural concepts, key bullet points, intuitive analogies, and critical exam topics.
+One unified codebase supports both:
+- **Local Windows Development**: Persistent Node + Express + Vite server on `http://localhost:3000` with Supabase persistence and local background job execution.
+- **Vercel Production**: Static Vite SPA + Express serverless API (`/api/index.ts`), direct browser-to-Supabase signed uploads, and Upstash QStash resumable OCR batching.
 
 ---
 
-## 🛠️ Tech Stack
+## Key Features
 
-- **Frontend**: React 19, TypeScript, Tailwind CSS, Lucide Icons, Canvas Confetti, Recharts
-- **Backend**: Node.js, Express, Multer
-- **AI & RAG**: Google GenAI SDK (`@google/genai`, Gemini 3.8 Flash), Vector Store, Hybrid Retrieval
-- **Document Parsers**: `mammoth` (DOCX), `word-extractor` (legacy DOC), `pdf-parse` (PDF)
-- **Bundler & Tooling**: Vite 6, TSX, ESBuild
+1. **Multi-Format Document Ingestion & RAG Pipeline**
+   - Supports **PDF (`.pdf`)**, **Word Documents (`.doc`, `.docx`)**, **Images & Handwritten Notes (`.png`, `.jpg`, `.jpeg`, `.webp`)**, and **Text/Markdown (`.txt`, `.md`)** up to 25 MB.
+   - Page-by-page text extraction (`pdf-parse`, `mammoth`, `word-extractor`), boilerplate cleaning, structural heading detection, and semantic chunking with page tracking.
+   - Multimodal Gemini Vision OCR for scanned PDFs, handwritten lecture notes, and embedded figures, with page-level checkpoints.
+   - Hybrid retrieval combining 128-dimensional `pgvector` cosine similarity and PostgreSQL lexical scoring.
 
----
+2. **Interactive Study Notebooks & Grounded AI Tutor**
+   - Organize materials into course notebooks (e.g., *MCA-201 DBMS*, *Operating Systems*, *Computer Networks*).
+   - Three grounded answering modes: Document-only, Combined (sources + general knowledge clearly separated), and General Tutor, with persistent multi-turn chat history and validated `[Document, Page X]` citations.
 
-## 🚀 Quick Start Guide
-
-### 1. Prerequisites
-- Node.js (v18 or higher)
-- npm or bun
-
-### 2. Installation
-```bash
-# Clone or unzip the repository
-cd study-ai-project
-
-# Install all dependencies
-npm install
-```
-
-### 3. Environment Setup
-Copy the example environment file:
-```bash
-cp .env.example .env
-```
-Add your Gemini API Key to `.env`:
-```env
-GEMINI_API_KEY=your_actual_gemini_api_key_here
-PORT=3000
-HOST=0.0.0.0
-```
-
-### 4. Running the Application
-```bash
-# Run development server (Frontend + Backend)
-npm run dev
-```
-Open your browser at `http://localhost:3000`.
-
-### 5. Production Build
-```bash
-# Build frontend and bundle server
-npm run build
-
-# Start production server
-npm start
-```
+3. **Smart Summaries, Question Generator & Timed Exam Mode**
+   - Generate and cache document summaries and conversation summaries.
+   - Generate grounded practice question sets (`mcq`, `true_false`, `fill_blank`, `short`, `long`, `conceptual`, `scenario`, `viva`) and take timed exams with topic weakness analytics.
 
 ---
 
-## 📂 Project Directory Structure
+## Tech Stack
 
-```
-├── public/                 # Static assets & public downloads
+- **Frontend**: React 19, TypeScript, Vite 6, Tailwind CSS v4, Lucide Icons, Recharts, Canvas Confetti
+- **Backend**: Node.js, Express, Multer, Upstash QStash (`@upstash/qstash`)
+- **Database, Auth & Storage**: Supabase Auth, PostgreSQL + `pgvector`, Supabase Private Storage
+- **AI**: Google GenAI SDK (`@google/genai`) server-side integration
+- **Document Parsing**: `pdf-parse` v2, `mammoth`, `word-extractor`
+
+---
+
+## Quick Start
+
+- **Local Setup on Windows**: Follow [LOCAL_SETUP.md](./LOCAL_SETUP.md) for step-by-step PowerShell setup, Supabase migrations, `.env` configuration, and running `npm run dev` on `http://localhost:3000`.
+- **Deploying to Vercel**: Follow [VERCEL_DEPLOYMENT.md](./VERCEL_DEPLOYMENT.md) for Supavisor pooling, direct signed uploads, Upstash QStash webhook configuration, and production verification.
+
+---
+
+## Project Directory Structure
+
+```text
+├── api/
+│   └── index.ts                  # Vercel serverless Express entry point
 ├── server/
-│   ├── api/
-│   │   ├── chatRoutes.ts       # RAG chat & tutor endpoints
-│   │   └── documentsRoutes.ts  # Document upload, status, metrics
+│   ├── api/                      # Express REST route handlers (chat, documents, jobs, questions, summary, analytics, workspace)
 │   ├── db/
-│   │   ├── database.ts         # Persistent JSON document & chunk database
-│   │   └── models.ts           # Schema models & TypeScript interfaces
+│   │   ├── database.ts           # PostgreSQL persistence layer + fallback adapter
+│   │   ├── inMemoryDatabase.ts   # Explicit opt-in dev-only fallback store
+│   │   ├── models.ts             # Backend data models
+│   │   └── supabaseClient.ts     # Supabase Auth/Admin + pg Pool configuration
+│   ├── middleware/               # Auth & rate-limiting middleware
 │   ├── queue/
-│   │   └── documentProcessor.ts# Background async ingestion pipeline
-│   ├── services/
-│   │   ├── chunker.ts          # Semantic chunking (500-800 tokens)
-│   │   ├── chunkValidator.ts   # Boundary & token density validation
-│   │   ├── embeddingService.ts # Vector embedding generation
-│   │   ├── llmService.ts       # Gemini 3.8 Flash grounded prompt generation
-│   │   ├── ocrService.ts       # Gemini Multimodal Vision for handwritten scans
-│   │   ├── pdfExtractor.ts     # Multi-format parser (PDF, DOC, DOCX, Images)
-│   │   ├── retriever.ts        # Hybrid retrieval (semantic vector + BM25 keyword)
-│   │   ├── structureDetector.ts# Heading & section detection
-│   │   ├── textCleaner.ts      # Header/footer artifact removal
-│   │   └── vectorStore.ts      # Vector index & similarity search
-│   └── config.ts               # Server & RAG configuration
+│   │   ├── documentProcessor.ts  # Idempotent ingestion + resumable OCR checkpoint pipeline
+│   │   └── jobQueueService.ts    # QStash + local Node job dispatch & startup recovery
+│   ├── services/                 # Gemini AI client, OCR, PDF/DOCX extractor, chunker, embeddings, retriever, vectorStore
+│   ├── app.ts                    # Express app, security headers, CORS, routes, static/SPA serving
+│   └── config.ts                 # Centralized runtime configuration
 ├── src/
-│   ├── components/             # React UI components (Dashboard, Workspace, Modals)
-│   ├── services/
-│   │   └── apiService.ts       # Client API and storage layer
-│   ├── types.ts                # App TypeScript interfaces
-│   ├── App.tsx                 # Main application controller & router
-│   ├── main.tsx                # React entry point
-│   └── index.css               # Tailwind CSS & theme tokens
-├── package.json
-├── server.ts                   # Express + Vite server entry
-├── tsconfig.json
-└── vite.config.ts
+│   ├── components/               # React UI components (Workspace, Dashboard, Modals, Auth, Analytics, Settings)
+│   ├── lib/supabase.ts           # Browser Supabase client
+│   ├── services/apiService.ts    # Typed frontend API + direct signed upload client
+│   └── App.tsx                   # Application controller & state manager
+├── supabase/migrations/          # SQL schemas (001_initial_schema.sql, 002_question_sets.sql)
+├── server.ts                     # Persistent local/self-hosted Node + Express + Vite server
+├── vercel.json                   # Vercel function settings & API/SPA rewrites
+├── LOCAL_SETUP.md                # Windows local setup guide
+└── VERCEL_DEPLOYMENT.md          # Vercel production deployment guide
 ```
-
----
-
-## 📜 License
-MIT License. Created for student academic learning, research, and exam preparation.

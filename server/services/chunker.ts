@@ -300,10 +300,36 @@ export class Chunker {
         return;
       }
 
-      const pageStart = bufferSegments[0].pageNumber;
-      const pageEnd = bufferSegments[bufferSegments.length - 1].pageNumber;
-      const chunkSection = bufferSegments[bufferSegments.length - 1].section || currentSection;
-      const chunkHeading = bufferSegments[bufferSegments.length - 1].heading || chunkSection;
+      const pageNums = bufferSegments
+        .map((s) => s.pageNumber)
+        .filter((n) => Number.isFinite(n) && n > 0);
+      const pageStart = pageNums.length > 0 ? Math.min(...pageNums) : 1;
+      const pageEnd = pageNums.length > 0 ? Math.max(...pageNums) : pageStart;
+
+      const uniqueSections: string[] = [];
+      const seenSections = new Set<string>();
+      const uniqueHeadings: string[] = [];
+      const seenHeadings = new Set<string>();
+
+      for (const seg of bufferSegments) {
+        for (const sPart of (seg.section || '').split(/\s*\|\s*/)) {
+          const cleanSec = sPart.trim();
+          if (cleanSec && !seenSections.has(cleanSec.toLowerCase())) {
+            seenSections.add(cleanSec.toLowerCase());
+            uniqueSections.push(cleanSec);
+          }
+        }
+        for (const hPart of (seg.heading || '').split(/\s*\|\s*/)) {
+          const cleanHead = hPart.trim();
+          if (cleanHead && !seenHeadings.has(cleanHead.toLowerCase())) {
+            seenHeadings.add(cleanHead.toLowerCase());
+            uniqueHeadings.push(cleanHead);
+          }
+        }
+      }
+
+      const chunkSection = uniqueSections.join(' | ').slice(0, 220) || currentSection;
+      const chunkHeading = uniqueHeadings.join(' | ').slice(0, 280) || chunkSection;
       const extractionMethod: 'text' | 'ocr' = bufferSegments.some((s) => s.method === 'ocr') ? 'ocr' : 'text';
       const chunkId = `${documentId}_chk_${chunkIndex.toString().padStart(4, '0')}`;
 
@@ -345,7 +371,35 @@ export class Chunker {
         const trimmedBlock = block.text.trim();
         if (!trimmedBlock) continue;
 
+        let blockStartsNewSection = false;
+        const blockHeadings: string[] = [];
+
+        if (block.kind === 'prose') {
+          const proseLines = trimmedBlock.split('\n');
+          for (let li = 0; li < proseLines.length; li++) {
+            const struct = structureDetector.detectLineStructure(proseLines[li]);
+            if (struct.type === 'section') {
+              if (struct.title && struct.title !== currentSection) {
+                blockStartsNewSection = true;
+              }
+              currentSection = struct.title;
+              currentHeading = struct.title;
+              if (struct.title) blockHeadings.push(struct.title);
+            } else if (struct.type === 'heading' || struct.type === 'definition') {
+              currentHeading = struct.title;
+              if (struct.title) blockHeadings.push(struct.title);
+            }
+          }
+        }
+
+        // Do not merge unrelated chapters/major sections when the prior buffer already has meaningful text
         if (
+          blockStartsNewSection &&
+          bufferSegments.length > 0 &&
+          bufferCharLength >= config.MIN_CHUNK_CHAR_LENGTH
+        ) {
+          flushBuffer(false);
+        } else if (
           bufferSegments.length > 0 &&
           bufferCharLength + 2 + trimmedBlock.length > maxChars &&
           bufferCharLength >= config.MIN_CHUNK_CHAR_LENGTH * 3
@@ -353,18 +407,10 @@ export class Chunker {
           flushBuffer(true);
         }
 
-        if (block.kind === 'prose') {
-          const proseLines = trimmedBlock.split('\n');
-          for (let li = 0; li < Math.min(proseLines.length, 6); li++) {
-            const struct = structureDetector.detectLineStructure(proseLines[li]);
-            if (struct.type === 'section') {
-              currentSection = struct.title;
-              currentHeading = struct.title;
-            } else if (struct.type === 'heading' || struct.type === 'definition') {
-              currentHeading = struct.title;
-            }
-          }
-        }
+        const segHeading =
+          blockHeadings.length > 0
+            ? Array.from(new Set(blockHeadings)).join(' | ')
+            : currentHeading || currentSection;
 
         const pieces = this.splitOversizedBlock(block, maxChars);
         for (const piece of pieces) {
@@ -382,7 +428,7 @@ export class Chunker {
             pageNumber: page.pageNumber,
             method: page.extractionMethod,
             section: currentSection,
-            heading: currentHeading || currentSection,
+            heading: segHeading,
           });
           bufferCharLength += (bufferSegments.length > 1 ? 2 : 0) + cleanPiece.length;
         }

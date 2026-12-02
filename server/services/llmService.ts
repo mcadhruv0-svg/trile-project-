@@ -4,9 +4,10 @@ import { AnswerMode, GroundedCitation, GroundingStatus } from '../db/models';
 import { ConstructedContext } from './contextBuilder';
 import {
   AIServiceError,
-  GEMINI_TEXT_MODELS,
   classifyGeminiError,
   getGeminiClientOrThrow,
+  getGeminiTextModels,
+  getRetryDelayMs,
 } from './aiClient';
 
 export interface ChatHistoryMessage {
@@ -169,6 +170,15 @@ function normalizeDocStem(name: string): string {
     .replace(/[_-]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function matchesSourceDocInAnswer(answerLower: string, answerStemNormalized: string, docName: string): boolean {
+  const full = normalizeDocName(docName);
+  if (full && answerLower.includes(full)) {
+    return true;
+  }
+  const stem = normalizeDocStem(docName);
+  return stem.length >= 4 && answerStemNormalized.includes(stem);
 }
 
 function pageOverlaps(aStart: number, aEnd: number, bStart: number, bEnd: number): boolean {
@@ -442,8 +452,9 @@ export class LLMService {
     }
 
     const lower = answerMarkdown.toLowerCase();
+    const answerStemNormalized = normalizeDocStem(answerMarkdown);
     const hasInlineDocMention = sourcesList.some((s) =>
-      lower.includes(s.docName.toLowerCase())
+      matchesSourceDocInAnswer(lower, answerStemNormalized, s.docName)
     );
 
     let finalSources: GroundedCitation[] =
@@ -459,7 +470,7 @@ export class LLMService {
         finalSources = [];
       } else if (finalSources.length === 0 && hasInlineDocMention) {
         finalSources = sourcesList
-          .filter((s) => lower.includes(s.docName.toLowerCase()))
+          .filter((s) => matchesSourceDocInAnswer(lower, answerStemNormalized, s.docName))
           .map((s) => this.toGroundedCitation(s));
       }
 
@@ -497,7 +508,7 @@ export class LLMService {
     } else if (status === 'partial') {
       if (finalSources.length === 0 && hasInlineDocMention) {
         finalSources = sourcesList
-          .filter((s) => lower.includes(s.docName.toLowerCase()))
+          .filter((s) => matchesSourceDocInAnswer(lower, answerStemNormalized, s.docName))
           .map((s) => this.toGroundedCitation(s));
       }
       if (finalSources.length === 0) {
@@ -510,7 +521,7 @@ export class LLMService {
           status = 'insufficient';
         } else if (hasInlineDocMention) {
           finalSources = sourcesList
-            .filter((s) => lower.includes(s.docName.toLowerCase()))
+            .filter((s) => matchesSourceDocInAnswer(lower, answerStemNormalized, s.docName))
             .map((s) => this.toGroundedCitation(s));
         } else {
           // Never fabricate or arbitrarily attach sourcesList[0] when no verifiable citation was produced
@@ -614,17 +625,24 @@ export class LLMService {
   }): Promise<string> {
     const { client, contents, systemInstruction, responseSchema, retryBaseDelayMs } = options;
 
-    const MAX_RETRY_PASSES = 2; // 1 initial pass + up to 2 bounded transient retries
+    const MAX_RETRY_PASSES = 3; // 1 initial pass + up to 3 bounded transient retries
+    const TIME_BUDGET_MS = 65_000;
+    const startTime = Date.now();
     let lastError: AIServiceError | null = null;
+    let lastRetryAfterMs: number | undefined;
 
     for (let pass = 0; pass <= MAX_RETRY_PASSES; pass++) {
+      if (Date.now() - startTime >= TIME_BUDGET_MS) break;
+
       if (pass > 0) {
-        const expDelay = retryBaseDelayMs * Math.pow(2, pass - 1);
-        const jitter = Math.floor(Math.random() * Math.max(25, Math.round(retryBaseDelayMs * 0.35)));
-        await new Promise((resolve) => setTimeout(resolve, expDelay + jitter));
+        const delayMs = getRetryDelayMs(pass - 1, retryBaseDelayMs, lastRetryAfterMs, 15_000);
+        if (Date.now() - startTime + delayMs > TIME_BUDGET_MS) break;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
       }
 
-      for (const modelName of GEMINI_TEXT_MODELS) {
+      let sawRetryableInPass = false;
+
+      for (const modelName of getGeminiTextModels()) {
         try {
           const genConfig: Record<string, any> = {
             systemInstruction,
@@ -636,7 +654,7 @@ export class LLMService {
             genConfig.responseSchema = responseSchema;
           }
 
-          if (modelName === 'gemini-4-hydrogen') {
+          if (modelName.startsWith('gemini-4-')) {
             genConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
           } else {
             genConfig.temperature = responseSchema ? 0.2 : 0.6;
@@ -656,11 +674,27 @@ export class LLMService {
           const classified = classifyGeminiError(modelErr);
           lastError = classified;
 
-          // Never retry permanent auth or invalid-request errors
-          if (!classified.retryable) {
+          // Never retry permanent auth or malformed-request errors
+          if (
+            classified.code === 'GEMINI_API_KEY_MISSING' ||
+            classified.code === 'GEMINI_API_KEY_INVALID' ||
+            classified.code === 'GEMINI_INVALID_REQUEST'
+          ) {
             throw classified;
           }
+
+          if (classified.retryAfterMs) {
+            lastRetryAfterMs = Math.max(lastRetryAfterMs || 0, classified.retryAfterMs);
+          }
+          if (classified.retryable) {
+            sawRetryableInPass = true;
+          }
+          // For 404 NOT_FOUND on one model, continue loop to try fallback model
         }
+      }
+
+      if (!sawRetryableInPass) {
+        break;
       }
     }
 

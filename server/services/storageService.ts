@@ -50,6 +50,79 @@ export class StorageService {
     }
   }
 
+  getBucketName(): string {
+    return this.bucket;
+  }
+
+  buildStoragePath(params: {
+    userId: string;
+    notebookId: string;
+    documentId: string;
+    originalFileName: string;
+  }): StoredFileResult {
+    const safeFileName = `${params.documentId}_${this.sanitizeFileName(params.originalFileName)}`;
+    const storagePath = `${params.userId}/${params.notebookId}/${params.documentId}/${safeFileName}`;
+    return { storagePath, storageFileName: safeFileName };
+  }
+
+  async createSignedUploadUrl(params: {
+    userId: string;
+    notebookId: string;
+    documentId: string;
+    originalFileName: string;
+    mimeType: string;
+    fileSize: number;
+  }): Promise<{
+    bucket: string;
+    storagePath: string;
+    storageFileName: string;
+    signedUrl: string;
+    token: string;
+  }> {
+    this.validateFileMeta(params.originalFileName, params.mimeType, params.fileSize);
+    const { storagePath, storageFileName } = this.buildStoragePath(params);
+
+    if (isLocalInMemoryMode()) {
+      throw new Error('Direct signed upload URLs are only available when Supabase Storage is configured.');
+    }
+
+    const supabase = getSupabaseAdmin();
+    const { data, error } = await supabase.storage
+      .from(this.bucket)
+      .createSignedUploadUrl(storagePath, { upsert: true });
+
+    if (error || !data?.signedUrl || !data?.token) {
+      throw new Error(`Failed to generate signed upload URL: ${error?.message || 'Unknown storage error'}`);
+    }
+
+    return {
+      bucket: this.bucket,
+      storagePath: data.path || storagePath,
+      storageFileName,
+      signedUrl: data.signedUrl,
+      token: data.token,
+    };
+  }
+
+  async verifyObjectExists(storagePath: string): Promise<{ exists: boolean; size?: number }> {
+    if (!storagePath || storagePath.startsWith('legacy/')) {
+      return { exists: false };
+    }
+    if (isLocalInMemoryMode()) {
+      const entry = this.localFiles.get(storagePath);
+      return entry ? { exists: true, size: entry.buffer.length } : { exists: false };
+    }
+    const supabase = getSupabaseAdmin();
+    const { data, error } = await supabase.storage.from(this.bucket).info(storagePath);
+    if (error || !data) {
+      return { exists: false };
+    }
+    return {
+      exists: true,
+      size: typeof data.size === 'number' ? data.size : undefined,
+    };
+  }
+
   async uploadBuffer(params: {
     userId: string;
     notebookId: string;
@@ -61,8 +134,12 @@ export class StorageService {
     const { userId, notebookId, documentId, originalFileName, mimeType, buffer } = params;
     this.validateFileMeta(originalFileName, mimeType, buffer.length);
 
-    const safeFileName = `${documentId}_${this.sanitizeFileName(originalFileName)}`;
-    const storagePath = `${userId}/${notebookId}/${documentId}/${safeFileName}`;
+    const { storagePath, storageFileName } = this.buildStoragePath({
+      userId,
+      notebookId,
+      documentId,
+      originalFileName,
+    });
 
     if (isLocalInMemoryMode()) {
       this.localFiles.set(storagePath, {
@@ -70,7 +147,7 @@ export class StorageService {
         mimeType: mimeType || 'application/octet-stream',
         fileName: originalFileName,
       });
-      return { storagePath, storageFileName: safeFileName };
+      return { storagePath, storageFileName };
     }
 
     const supabase = getSupabaseAdmin();
@@ -85,7 +162,7 @@ export class StorageService {
 
     return {
       storagePath,
-      storageFileName: safeFileName,
+      storageFileName,
     };
   }
 
